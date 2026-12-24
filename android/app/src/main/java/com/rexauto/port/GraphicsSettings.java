@@ -162,9 +162,6 @@ public final class GraphicsSettings {
             m.put("async_shader_compilation", "true");
             // leave cores to the game while it plays on
             m.put("vulkan_pipeline_creation_threads", "3");
-            // find out how far down screen-space draws (clears, filters) reach, instead of
-            // taking them to cover all of the render target memory and copying that around
-            m.put("execute_unclipped_draw_vs_on_cpu", "true");
             m.put("vulkan_async_skip_incomplete_frames", "true");
             // present: FIFO only (mailbox/immediate keep the GPU busy rendering
             // frames the panel never shows -- pure heat on a phone)

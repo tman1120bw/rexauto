@@ -35,14 +35,20 @@ main() {
   echo "== crash report"
   sh_ "ls -l $D/logs"
   sh_ "cat $D/logs/crash.txt 2>/dev/null || cat $D/logs/crash.prev.txt" | cut -c1-200 | head -60
-  echo "== graphics time in one frame"
+  echo "== graphics time in one frame - keep playing"
+  # The game measures only while asked to.
+  sh_ "setprop debug.rex.gpu_frame_log 1"; sleep 10
   sh_ "cat $D/logs/gpu_frame.txt" | cut -c1-150 | head -52
+  echo "== the same, in order"
+  sh_ "cat $D/logs/gpu_frame.txt.all" | tr -s " " | cut -c1-90 | head -230
+  sh_ "setprop debug.rex.gpu_frame_log 0"
   echo "== driver"; sh_ "run-as $PKG cat files/gpu_driver/driver.txt 2>&1" | cut -c1-100 | head -2
   sh_ "tail -c 40000 $D/logs/bigs2.log" | grep -E "Turnip|Adreno" | tail -1 | cut -c1-160
   echo "== system crash log"
   sh_ "logcat -b crash -d -v brief -t 400" | grep -A40 "rexauto.port.bigs2" | grep -E "bigs2|signal|Abort|#[0-9]+ pc" | cut -c1-170 | tail -25
   echo "== low memory or graphics errors"
   sh_ "logcat -d -v time -t 6000" | grep -iE "lowmemorykiller.*bigs2|kgsl|adreno.*(fault|error|hang)|device.?lost|gpu.*(fault|hang)" | grep -v "avc:" | cut -c1-200 | tail -12
+  echo "== vibrator"; sh_ "dumpsys vibrator_manager" | grep -iE "capabilit|resonant|mVibratorInfo|VibratorInfo\{" | cut -c1-240 | head -8
   echo "== rumble (heavy motor, light motor)"
   sh_ "logcat -d -v time -s rumble:I" | grep -v "^-" | cut -c7-80 | tail -30
   echo "== end of the game's log"

@@ -97,8 +97,8 @@ public class MainActivity extends SDLActivity {
             if (padRumbled && hasExternalPad()) return;
             android.util.Log.i("rumble", low + " " + high);
             // One motor for the pad's two, the heavy left and the light right one: the
-            // shares SDL uses. A held rumble is sent again before the second is over.
-            a.vibrate(0.6f * motor(low) + 0.4f * motor(high), 1000);
+            // shares SDL uses.
+            a.rumble(0.6f * motor(low) + 0.4f * motor(high));
         });
     }
 
@@ -107,6 +107,26 @@ public class MainActivity extends SDLActivity {
     private static float motor(int speed) {
         float v = speed / 65535f;
         return v < 0.15f ? 0f : v;
+    }
+
+    // The Odin 2's motor is a spinning weight (ERM), like a pad's but only one. It runs on
+    // for a while by itself, and every new command gives it another push. So: few commands,
+    // and none for the second half of a fade.
+    private static final int RUMBLE_STEPS = 6;
+    private float mRumbleLast, mRumblePeak;
+    private int mRumbleStep;
+    private long mRumbleTime;
+
+    private void rumble(float v) {
+        // Growing, or held (the native side repeats a held value 3 times a second).
+        if (v >= mRumbleLast) mRumblePeak = v;
+        mRumbleLast = v;
+        int step = v < 0.5f * mRumblePeak ? 0 : (int) Math.ceil(v * RUMBLE_STEPS);
+        long now = android.os.SystemClock.uptimeMillis();
+        if (step == mRumbleStep && (step == 0 || now - mRumbleTime < 250)) return;
+        mRumbleStep = step;
+        mRumbleTime = now;
+        vibrate((float) step / RUMBLE_STEPS, 600);
     }
 
     /** Sets the strength and lets it be felt. */
@@ -123,7 +143,7 @@ public class MainActivity extends SDLActivity {
             if (level <= 0.01f) {
                 v.cancel();
             } else if (v.hasAmplitudeControl()) {
-                v.vibrate(VibrationEffect.createOneShot(ms, Math.max(1, Math.round(255 * level))));
+                v.vibrate(VibrationEffect.createOneShot(ms, Math.round(50 + 205 * level)));  // less doesn't start it
             } else {
                 v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
             }
