@@ -1,0 +1,87 @@
+# Installs an APK built by "Recompile for Android" on an emulator, opens the
+# launcher and its settings menu, and drives the menu with the D-pad. Needs no
+# game files. Actions -> "Test APK" -> Run workflow -> the build's run id.
+name: Test APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Run id of the build (the number at the end of its address)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Get the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -p '*-android-apk' -D dl
+          find dl -name '*.apk' -exec cp {} app.apk \;
+          ls -la app.apk; sha256sum app.apk
+
+      - name: Signature and manifest
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --verbose --print-certs app.apk
+          "$BT/zipalign" -c -v 4 app.apk | tail -1
+          "$BT/aapt2" dump badging app.apk
+          unzip -lv app.apk | grep -E 'lib/|classes'
+
+      - name: Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          SM="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$SM/sdkmanager" --licenses >/dev/null 2>&1 || true
+          # Android 13, as on the Odin 2. The Google image can run arm64 apps.
+          "$SM/sdkmanager" "emulator" "platform-tools" "system-images;android-33;google_apis;x86_64" >/dev/null
+          echo no | "$SM/avdmanager" create avd -n t -k "system-images;android-33;google_apis;x86_64" -d pixel_5 --force
+          nohup "$ANDROID_HOME/emulator/emulator" -avd t -no-window -no-audio -no-boot-anim -no-snapshot \
+            -memory 4096 -gpu swiftshader_indirect > emu.log 2>&1 &
+          ADB="$ANDROID_HOME/platform-tools/adb"
+          timeout 300 "$ADB" wait-for-device
+          for i in $(seq 100); do [ "$("$ADB" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break; sleep 3; done
+          "$ADB" shell getprop ro.product.cpu.abilist
+
+      - name: Install and drive the menu
+        run: |
+          ADB="$ANDROID_HOME/platform-tools/adb"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          PKG=$("$BT/aapt2" dump badging app.apk | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          "$ADB" install app.apk
+          "$ADB" logcat -c
+          "$ADB" shell am start -W -n "$PKG/com.rexauto.port.SetupActivity"
+          sleep 5
+          ui() { "$ADB" shell uiautomator dump /sdcard/u.xml >/dev/null 2>&1; "$ADB" exec-out cat /sdcard/u.xml; }
+          texts() { ui | grep -o 'text="[^"]*"' | grep -v 'text=""' || true; }
+          fail() { echo "::error::$1"; "$ADB" logcat -d -s AndroidRuntime:E | tail -40; exit 1; }
+          echo "--- launcher"; texts
+          B=$(ui | grep -oi 'text="Game settings[^>]*bounds="[^"]*"' | grep -o 'bounds="[^"]*"' | grep -o '[0-9]*' | tr '\n' ' ')
+          [ -n "$B" ] || fail "no settings button in the launcher"
+          set -- $B; "$ADB" shell input tap $((($1+$3)/2)) $((($2+$4)/2)); sleep 2
+          echo "--- menu"; texts
+          texts | grep -q '60 FPS  ' || fail "menu did not open at 60 FPS"
+          "$ADB" shell input keyevent 22; sleep 1        # D-pad right on the first row
+          texts | grep -q '30 FPS  ' || fail "D-pad right did not change the frame rate"
+          "$ADB" shell input keyevent 96; sleep 1        # A
+          texts | grep -q '60 FPS  ' || fail "A did not change the frame rate"
+          "$ADB" shell input keyevent 20; "$ADB" shell input keyevent 22; sleep 1
+          texts | grep -q 'Daylight  ' || fail "D-pad down / right did not reach day lighting"
+          "$ADB" shell input keyevent 97; sleep 1        # B
+          texts | grep -q 'Day lighting' && fail "B did not close the menu"
+          "$ADB" logcat -d -s AndroidRuntime:E | grep -q "$PKG" && fail "the app crashed"
+          echo "install, launcher and menu: OK"
+
+      - name: Emulator log
+        if: failure()
+        run: tail -30 emu.log || true
