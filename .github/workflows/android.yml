@@ -255,6 +255,15 @@ jobs:
           test -f autoports/${{ inputs.name }}/port/src/main.cpp
           sed -n '1,8p' autoports/${{ inputs.name }}/port/generated/default/sources.cmake
 
+      # An earlier run's code comes with that run's hooks.
+      - name: Current game-specific hooks
+        if: inputs.reuse_run != ''
+        run: |
+          set -euo pipefail
+          in="android/titles/$TITLE_ID/tb2_hooks.cpp.in"
+          out="autoports/${{ inputs.name }}/port/src/tb2_hooks.cpp"
+          if [ -f "$in" ] && [ -f "$out" ]; then sed "s/@NAME@/${{ inputs.name }}/g" "$in" > "$out"; echo "updated"; fi
+
       - name: Host toolchain
         run: |
           sudo apt-get update

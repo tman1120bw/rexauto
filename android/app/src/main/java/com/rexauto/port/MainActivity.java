@@ -95,14 +95,24 @@ public class MainActivity extends SDLActivity {
         MainActivity a = (MainActivity) self;
         a.mUi.post(() -> {
             if (padRumbled && hasExternalPad()) return;
-            a.vibrate(Math.max(low, high) / 65535f, 5000);  // held until the game changes it
+            android.util.Log.i("rumble", low + " " + high);
+            // One motor for the pad's two, the heavy left and the light right one: the
+            // shares SDL uses. A held rumble is sent again before the second is over.
+            a.vibrate(0.6f * motor(low) + 0.4f * motor(high), 1000);
         });
+    }
+
+    /** Games let a rumble fade out. A console pad's motors stop turning at about a seventh
+     *  of full strength; this one would go on buzzing. */
+    private static float motor(int speed) {
+        float v = speed / 65535f;
+        return v < 0.15f ? 0f : v;
     }
 
     /** Sets the strength and lets it be felt. */
     void setRumble(int percent) {
         sRumblePercent = percent;
-        vibrate(1f, 350);
+        vibrate(1f, 200);
     }
 
     private void vibrate(float strength, long ms) {
@@ -113,8 +123,7 @@ public class MainActivity extends SDLActivity {
             if (level <= 0.01f) {
                 v.cancel();
             } else if (v.hasAmplitudeControl()) {
-                // Below about a fifth a motor this size does not turn.
-                v.vibrate(VibrationEffect.createOneShot(ms, Math.round(50 + 205 * level)));
+                v.vibrate(VibrationEffect.createOneShot(ms, Math.max(1, Math.round(255 * level))));
             } else {
                 v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
             }

@@ -37,6 +37,7 @@ final class TitleMenu extends Dialog {
     private static final int OPT_DAYLIGHT = 2;
     private static final int OPT_VOICE = 3;
     private static final int OPT_VOLUME = 4;
+    private static final int OPT_BLUR = 5;
 
     private static final String NOW = "Applies now.";
     private static final String NEXT_MATCH = "Applies from the next match.";
@@ -131,8 +132,12 @@ final class TitleMenu extends Dialog {
                     new int[]{50, 75, 100, 130, 160, 200}, gs::volume,
                     v -> { gs.setVolume(v); nativeSet(OPT_VOLUME, v); });
         }
-        choice("Fast shader math (experimental)", "Less work for the graphics chip. Turn it off if things flicker. " + NEXT_START,
-                onOff, () -> gs.fastShaders() ? 1 : 0, i -> gs.setFastShaders(i == 1));
+        if (isBigs2()) {
+            choice("Background blur", "The soft focus behind players. Off is a trial: go back to On if something "
+                            + "looks wrong. " + NOW,
+                    new String[]{"On", "Off"}, () -> gs.blur() ? 0 : 1,
+                    i -> { gs.setBlur(i == 0); nativeSet(OPT_BLUR, i == 0 ? 1 : 0); });
+        }
         choice("Rumble", "The handheld's own motor. It buzzes when you change this. " + NOW,
                 new String[]{"Off", "Light", "Medium", "Full"},
                 () -> gs.rumble() <= 0 ? 0 : gs.rumble() <= 40 ? 1 : gs.rumble() <= 70 ? 2 : 3,

@@ -57,12 +57,12 @@ public final class GraphicsSettings {
      * knobs above; "performance" is the default because a phone GPU is roughly a
      * tenth of the Xenos+CPU budget the game was tuned for.
      *
-     *   performance  -- 720p guest mode, 1x scale, no anisotropic filtering, no
+     *   performance  -- 720p guest mode, 1x scale, 8x anisotropic filtering, no
      *                   memexport readback (GPU->CPU sync stall every frame),
      *                   occlusion queries answered with a constant instead of a
      *                   GPU round-trip, vsync via FIFO (no tearing, no busy loop),
      *                   texture cache capped so it never evicts mid-level.
-     *   balanced     -- like performance but 4x anisotropic and real occlusion
+     *   balanced     -- like performance but real occlusion
      *                   queries (some games use them for lens flares / LOD).
      *   accuracy     -- SDK defaults (what the desktop port runs).
      */
@@ -94,9 +94,9 @@ public final class GraphicsSettings {
     public int volume() { return prefs.getInt("tb2_volume", 100); }
     public void setVolume(int v) { prefs.edit().putInt("tb2_volume", v).commit(); }
 
-    /** Lets the GPU fuse multiplies and adds in the game's shaders. */
-    public boolean fastShaders() { return prefs.getBoolean("fast_shaders", false); }
-    public void setFastShaders(boolean v) { prefs.edit().putBoolean("fast_shaders", v).commit(); }
+    /** The game's background blur (depth of field). */
+    public boolean blur() { return prefs.getBoolean("tb2_blur", true); }
+    public void setBlur(boolean v) { prefs.edit().putBoolean("tb2_blur", v).commit(); }
 
     /** Percent of full strength for the device's own motor, 0 = off. */
     public int rumble() { return prefs.getInt("rumble", 100); }
@@ -139,7 +139,7 @@ public final class GraphicsSettings {
         m.put("draw_resolution_scale_x", Integer.toString(resolutionScale()));
         m.put("draw_resolution_scale_y", Integer.toString(resolutionScale()));
         m.put("vsync", Boolean.toString(vsync()));
-        m.put("vulkan_precise_shader_math", Boolean.toString(!fastShaders()));
+        m.put("present_fsr_sharpness_reduction", "0");  // as sharp as it goes
         m.put("present_effect", presentEffect());
         m.put("video_mode_width", Integer.toString(videoWidth()));
         m.put("video_mode_height", Integer.toString(videoHeight()));
@@ -180,17 +180,18 @@ public final class GraphicsSettings {
             m.put("vulkan_dynamic_rendering", "true");
         }
         if (p.equals("performance")) {
-            m.put("anisotropic_override", "0");          // 0 = off
+            m.put("anisotropic_override", "4");          // 8x
             m.put("occlusion_query_enable", "false");    // constant answer, no GPU round-trip
             m.put("native_2x_msaa", "false");            // resolve 2xMSAA as 1x
             m.put("gamma_render_target_as_unorm16", "false"); // 8-bit gamma RTs: half the bandwidth
         } else if (p.equals("balanced")) {
-            m.put("anisotropic_override", "3");          // 4x
+            m.put("anisotropic_override", "4");          // 8x
         }
         if (anisotropy() != -2) m.put("anisotropic_override", Integer.toString(anisotropy()));
         m.put("env.TB2_FPS60", fps60() ? "1" : "0");
         m.put("env.TB2_MSAA", msaa() ? "1" : "0");
         m.put("env.TB2_DAYLIGHT", daylight() ? "1" : "0");
+        m.put("env.TB2_BLUR", blur() ? "1" : "0");
         m.put("env.TB2_VOICE", Integer.toString(voiceVolume()));
         m.put("env.TB2_VOLUME", Integer.toString(volume()));
         m.put("env.REXPORT_TOUCH_PAD", showTouchPad() ? "1" : "0");

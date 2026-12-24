@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -45,6 +46,8 @@ struct Options {
   std::atomic<bool> msaa{EnvOn("TB2_MSAA", false)};
   // Early-afternoon colours in day games. Read when a park is loaded.
   std::atomic<bool> daylight{EnvOn("TB2_DAYLIGHT", false)};
+  // Depth of field blur.
+  std::atomic<bool> blur{EnvOn("TB2_BLUR", true)};
 };
 
 int EnvInt(const char* name, int fallback) {
@@ -93,6 +96,7 @@ extern "C" void tb2_set_option(int id, int value) {
     case 2: Opt().daylight.store(value != 0); break;
     case 3: g_voice.store(value); ApplyMix(); break;
     case 4: g_volume.store(value); ApplyMix(); break;
+    case 5: Opt().blur.store(value != 0); break;
     default: break;
   }
 }
@@ -152,6 +156,9 @@ REX_EXTERN(sub_82491CB8) {
 // SetPixelShaderConstantF(r3 device, r4 register, r5 data, r6 count). At a camera
 // cut the depth of field blur has radius 0 and its 16 weights come out NaN, which
 // turns the frame black. Equal weights make that blur a plain copy.
+namespace {
+thread_local bool g_blur_weights_set = false;
+}
 REX_EXTERN(__imp__sub_823BC8E8);
 REX_EXTERN(sub_823BC8E8) {
   if (ctx.r4.u32 == 65 && ctx.r6.u32 == 4) {
@@ -165,6 +172,26 @@ REX_EXTERN(sub_823BC8E8) {
       const uint32_t sixteenth = __builtin_bswap32(0x3D800000u);  // 1/16
       for (uint32_t i = 0; i < 16; ++i) std::memcpy(Host(base, data + i * 4), &sixteenth, 4);
     }
+    // c65-c68 are 16 weights only if they add up to 1; other effects may use the
+    // same registers for something else.
+    float sum = 0.0f;
+    bool weights = true;
+    for (uint32_t i = 0; i < 16; ++i) {
+      const float w = std::bit_cast<float>(LoadBE32(Host(base, data + i * 4)));
+      weights &= w >= 0.0f && w <= 1.0f;
+      sum += w;
+    }
+    g_blur_weights_set = weights && std::fabs(sum - 1.0f) < 0.05f;
+  } else if (ctx.r4.u32 == 69 && ctx.r6.u32 == 8 && g_blur_weights_set && !Opt().blur.load()) {
+    // The 16 sample offsets: all in one place, the blur is a copy. The buffer is the
+    // engine's, so it gets its own values back.
+    uint8_t* offsets = Host(base, ctx.r5.u32);
+    uint8_t saved[128];
+    std::memcpy(saved, offsets, sizeof(saved));
+    std::memset(offsets, 0, sizeof(saved));
+    __imp__sub_823BC8E8(ctx, base);
+    std::memcpy(offsets, saved, sizeof(saved));
+    return;
   }
   __imp__sub_823BC8E8(ctx, base);
 }

@@ -43,6 +43,8 @@ main() {
   sh_ "logcat -b crash -d -v brief -t 400" | grep -A40 "rexauto.port.bigs2" | grep -E "bigs2|signal|Abort|#[0-9]+ pc" | cut -c1-170 | tail -25
   echo "== low memory or graphics errors"
   sh_ "logcat -d -v time -t 6000" | grep -iE "lowmemorykiller.*bigs2|kgsl|adreno.*(fault|error|hang)|device.?lost|gpu.*(fault|hang)" | grep -v "avc:" | cut -c1-200 | tail -12
+  echo "== rumble (heavy motor, light motor)"
+  sh_ "logcat -d -v time -s rumble:I" | grep -v "^-" | cut -c7-80 | tail -30
   echo "== end of the game's log"
   sh_ "tail -c 6000 $D/logs/bigs2.log" | cut -c1-220 | tail -20
   echo "== settings"; sh_ "cat $D/settings.txt" | grep -v '^#' | tr '\n' ' '; echo
