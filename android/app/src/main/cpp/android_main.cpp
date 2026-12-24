@@ -637,6 +637,8 @@ int RunAndroidApp() {
   // the vsync worker should sleep, not spin.
   args.emplace_back("--ignore_thread_affinities=true");
   args.emplace_back("--ignore_thread_priorities=true");
+  // Where the GPU time goes, one frame every few seconds (tools/report_from_device.sh).
+  args.emplace_back(fmt::format("--vulkan_gpu_frame_log={}/gpu_frame.txt", log_dir));
   args.emplace_back("--log_flush_interval=5");  // batch log writes
   for (auto& a : ReadSettingsArgs(external_dir + "/" + kSettingsFileName)) {
     ALOGI("setting: %s", a.c_str());

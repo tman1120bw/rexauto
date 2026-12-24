@@ -104,8 +104,8 @@ extern "C" uint32_t tb2_frame_count() { return g_swaps.load(std::memory_order_re
 REX_EXTERN(__imp__sub_823BA340);
 REX_EXTERN(sub_823BA340) {
   static const bool mixed = [] {  // first frame: settings.txt is in the environment by now
-    if (g_voice.load() == 0) g_voice.store(EnvInt("TB2_VOICE", 180));
-    if (g_volume.load() == 0) g_volume.store(EnvInt("TB2_VOLUME", 130));
+    if (g_voice.load() == 0) g_voice.store(EnvInt("TB2_VOICE", 100));
+    if (g_volume.load() == 0) g_volume.store(EnvInt("TB2_VOLUME", 100));
     ApplyMix();
     return true;
   }();

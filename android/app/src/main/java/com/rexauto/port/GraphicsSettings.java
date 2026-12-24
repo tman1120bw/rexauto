@@ -89,9 +89,9 @@ public final class GraphicsSettings {
     public void setDaylight(boolean v) { prefs.edit().putBoolean("tb2_daylight", v).commit(); }
 
     /** Percent of the SDK's own level for the commentary (centre) channel / everything. */
-    public int voiceVolume() { return prefs.getInt("tb2_voice", 180); }
+    public int voiceVolume() { return prefs.getInt("tb2_voice", 100); }
     public void setVoiceVolume(int v) { prefs.edit().putInt("tb2_voice", v).commit(); }
-    public int volume() { return prefs.getInt("tb2_volume", 130); }
+    public int volume() { return prefs.getInt("tb2_volume", 100); }
     public void setVolume(int v) { prefs.edit().putInt("tb2_volume", v).commit(); }
 
     /** Lets the GPU fuse multiplies and adds in the game's shaders. */
@@ -162,6 +162,9 @@ public final class GraphicsSettings {
             m.put("async_shader_compilation", "true");
             // leave cores to the game while it plays on
             m.put("vulkan_pipeline_creation_threads", "3");
+            // find out how far down screen-space draws (clears, filters) reach, instead of
+            // taking them to cover all of the render target memory and copying that around
+            m.put("execute_unclipped_draw_vs_on_cpu", "true");
             m.put("vulkan_async_skip_incomplete_frames", "true");
             // present: FIFO only (mailbox/immediate keep the GPU busy rendering
             // frames the panel never shows -- pure heat on a phone)
