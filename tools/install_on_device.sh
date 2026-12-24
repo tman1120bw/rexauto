@@ -22,17 +22,27 @@ main() {
 
   say "Looking for the device (up to 60 seconds)"
   "$A" start-server </dev/null
+  # Real devices only: an Android emulator open on this Mac shows up here too.
   for i in $(seq 30); do
-    STATE=$("$A" devices </dev/null | awk 'NR>1 && $2 {print $2; exit}')
-    [ "$STATE" = device ] && break
-    case $STATE in
-      unauthorized) echo "  look at the device's screen and tap ALLOW" ;;
-      "")           echo "  not seen yet - check the cable" ;;
-      *)            echo "  $STATE" ;;
+    LIST=$("$A" devices </dev/null | tr -d '\r' | awk 'NR>1 && NF>=2 && $1 !~ /^(emulator-|localhost:|127\.0\.0\.1:)/ {print $1, $2}')
+    SERIAL=$(echo "$LIST" | awk '$2=="device" {print $1; exit}')
+    [ -n "$SERIAL" ] && [ "$("$A" -s "$SERIAL" shell getprop ro.kernel.qemu </dev/null | tr -d '\r')" = 1 ] && SERIAL=
+    [ -n "$SERIAL" ] && break
+    case $LIST in
+      *unauthorized*) echo "  look at the device's screen and tap ALLOW" ;;
+      "")             echo "  not seen yet - check the cable and that USB debugging is on" ;;
+      *)              echo "  $LIST" ;;
     esac
     sleep 2
   done
-  [ "$STATE" = device ] || { say "FAILED: no usable device (state: ${STATE:-none})"; return 1; }
+  if [ -z "$SERIAL" ]; then
+    say "FAILED: no real device found. adb sees:"
+    "$A" devices -l </dev/null
+    echo "USB devices on this Mac:"
+    ioreg -p IOUSB -w0 2>/dev/null | grep -o '+-o [^@]*' | sed 's/+-o /  /' | sort -u
+    return 1
+  fi
+  export ANDROID_SERIAL=$SERIAL  # every adb command below goes to this one
   echo "found: $("$A" shell getprop ro.product.model </dev/null | tr -d '\r'), Android $("$A" shell getprop ro.build.version.release </dev/null | tr -d '\r')"
   echo "already installed: $("$A" shell pm list packages </dev/null | tr -d '\r' | grep rexauto || echo none)"
 
