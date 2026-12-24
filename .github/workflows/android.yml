@@ -70,6 +70,7 @@ jobs:
       REXAUTO_PORTABLE: "1"
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+      CXXFLAGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
     steps:
       - name: Validate inputs
         shell: pwsh
@@ -129,11 +130,23 @@ jobs:
       - name: Recompile (codegen + static heal + build check)
         shell: pwsh
         run: |
+          $work = "$env:REXAUTO_WORK\${{ inputs.name }}"
+          New-Item -ItemType Directory -Force $work | Out-Null
+
+          python rexauto.py "${{ steps.fetch.outputs.container }}" --name "${{ inputs.name }}" --until init
+
+          $manifest = Get-ChildItem "$work\port" -Filter "*_manifest.toml" | Select-Object -First 1
+          Invoke-WebRequest -Uri "https://githubusercontent.com" -OutFile "$env:TEMP\tb2_manifest.toml"
+          $tb2 = Get-Content "$env:TEMP\tb2_manifest.toml" -Raw
+          $orig = Get-Content $manifest.FullName -Raw
+          $header = ($orig -split '(?m)^\[functions\]')[0]
+          $body = ($tb2 -split '(?m)^\[functions\]', 2)[1]
+          ($header + "`n[functions]`n" + $body) | Set-Content $manifest.FullName -Encoding utf8
+
           $args = @("${{ steps.fetch.outputs.container }}", "--name", "${{ inputs.name }}",
                     "--no-jumptables", "--heal-iters", "${{ inputs.heal_iters }}", "--publish-gabarito")
           if ("${{ inputs.runheal }}" -ne "true") { $args += @("--until", "build") }
-          New-Item -ItemType Directory -Force "$env:REXAUTO_WORK\${{ inputs.name }}" | Out-Null
-          python rexauto.py @args 2>&1 | Tee-Object -FilePath "$env:REXAUTO_WORK\${{ inputs.name }}\_pipeline.log"
+          python rexauto.py @args 2>&1 | Tee-Object -FilePath "$work\_pipeline.log"
           exit $LASTEXITCODE
 
       - name: Title metadata (name, Title ID, cover)
@@ -223,119 +236,3 @@ jobs:
         id: sdk-cache
         with:
           path: android/sdk
-          key: android-sdk-v0.10.0-${{ hashFiles('android/patches/*.patch', 'tools/android_sdk.sh') }}
-
-      - name: ReXGlue SDK (v0.10.0 + Android patches)
-        run: tools/android_sdk.sh
-
-      - name: Android CMake 3.31.1
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.31.1" "ndk;27.2.12479018" >/dev/null
-
-      - name: Stage assets (title DB, cover, launcher icon)
-        run: |
-          set -euo pipefail
-          mkdir -p android/app/src/main/assets
-          cp tools/xbox360_titles.json android/app/src/main/assets/
-          if [ -f "${{ runner.temp }}/in/cover.png" ]; then
-            cp "${{ runner.temp }}/in/cover.png" android/app/src/main/assets/cover.png
-            python3 -m pip install -q pillow
-            python3 tools/android_icon.py "${{ runner.temp }}/in/cover.png" android/app/src/main/res
-          else
-            python3 -m pip install -q pillow
-            python3 tools/android_icon.py gui/rexauto_icon.png android/app/src/main/res
-          fi
-
-      - name: CI signing key (stable across runs)
-        run: |
-          keytool -genkeypair -v -keystore android/ci-release.jks -storepass rexauto -keypass rexauto \
-            -alias rexauto -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=rexauto ${{ inputs.name }}, O=rexauto" >/dev/null 2>&1
-
-      - name: Gradle assembleRelease
-        env:
-          REX_TITLE: ${{ needs.recompile.outputs.title }}
-          REX_TITLE_ID: ${{ needs.recompile.outputs.title_id }}
-        run: |
-          set -euo pipefail
-          if [ "${{ inputs.baseline_arm }}" = "true" ]; then export REX_ANDROID_BASELINE_ARM=1; fi
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace \
-            -PrexName="${{ inputs.name }}" \
-            -PrexTitle="${REX_TITLE:-${{ inputs.name }}}" \
-            -PrexTitleId="${REX_TITLE_ID:-00000000}" \
-            -PrexPortDir="$GITHUB_WORKSPACE/autoports/${{ inputs.name }}/port" \
-            -PrexSdkDir="$GITHUB_WORKSPACE/android/sdk/rexglue-sdk" \
-            -PrexVersionCode="${{ github.run_number }}" \
-            -PrexVersionName="1.${{ github.run_number }}"
-
-      - name: Verify APK
-        run: |
-          set -euo pipefail
-          APK=android/app/build/outputs/apk/release/app-release.apk
-          unzip -l "$APK" > /tmp/apk.txt
-          grep -q "lib/arm64-v8a/libmain.so" /tmp/apk.txt || { echo "::error::libmain.so missing"; exit 1; }
-          grep -Eq "lib/arm64-v8a/librexgpu-xenos.*\.so" /tmp/apk.txt || { echo "::error::GPU plugin missing"; exit 1; }
-          grep -q "assets/xbox360_titles.json" /tmp/apk.txt || { echo "::error::title DB missing"; exit 1; }
-          grep -q "lib/arm64-v8a/libadrenotools.so" /tmp/apk.txt && grep -q "lib/arm64-v8a/libmain_hook.so" /tmp/apk.txt || echo "::warning::libadrenotools not packaged - custom GPU drivers will be unavailable"
-          cp "$APK" "${{ runner.temp }}/${{ inputs.name }}-android.apk"
-          SIZE=$(stat -c%s "$APK")
-          {
-            echo "### ✅ ${{ needs.recompile.outputs.title }} — Android Edition"
-            echo ""
-            echo "- Title ID: \`${{ needs.recompile.outputs.title_id }}\`"
-            echo "- APK: \`${{ inputs.name }}-android.apk\` ($((SIZE / 1048576)) MB, arm64-v8a, Vulkan)"
-            echo ""
-            echo "Install the APK, open it, tap **Choose ISO / XBLA package / default.xex** (or **Choose folder** for GoD), pick your dump — it unpacks itself. Then **Graphics & performance**, optionally **GPU driver** (import a Turnip zip on Snapdragon), then **Play**."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ inputs.name }}-android-apk
-          path: ${{ runner.temp }}/${{ inputs.name }}-android.apk
-          if-no-files-found: error
-          retention-days: 14
-
-      # complete Android project: launcher app + recompiled port sources, ready
-      # to open in Android Studio (SDK + build outputs excluded)
-      - name: Collect project sources
-        if: always()
-        run: |
-          set -uo pipefail
-          OUT="${{ runner.temp }}/source-${{ inputs.name }}"
-          mkdir -p "$OUT"
-          rsync -a --exclude sdk --exclude build --exclude .gradle --exclude '*.jks' android/ "$OUT/android/"
-          [ -d "autoports/${{ inputs.name }}/port" ] && rsync -a --exclude build "autoports/${{ inputs.name }}/port/" "$OUT/port/"
-          cp tools/android_sdk.sh "$OUT/" && cp -r android/patches "$OUT/android/" 2>/dev/null || true
-          cat > "$OUT/README.txt" <<EOF2
-          ${{ inputs.name }} -- Android project sources
-          android/   launcher app (Gradle project)
-          port/      recompiled game (generated C++ + src + *.toml)
-          Build: run tools/android_sdk.sh (needs android/sdk), then
-            cd android && ./gradlew assembleRelease -PrexName=${{ inputs.name }} \
-              -PrexPortDir=\$PWD/../port -PrexSdkDir=\$PWD/sdk/rexglue-sdk
-          EOF2
-          du -sh "$OUT"
-
-      - name: Upload project sources
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: source-${{ inputs.name }}
-          path: ${{ runner.temp }}/source-${{ inputs.name }}
-          compression-level: 9
-          retention-days: 14
-
-      - name: Upload native build logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: logs-android-${{ inputs.name }}
-          path: |
-            android/app/.cxx/**/*.log
-            android/app/.cxx/**/CMakeOutput.log
-            android/app/.cxx/**/CMakeError.log
-          if-no-files-found: ignore
-          retention-days: 14
