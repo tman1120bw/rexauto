@@ -94,6 +94,10 @@ public final class GraphicsSettings {
     public int volume() { return prefs.getInt("tb2_volume", 100); }
     public void setVolume(int v) { prefs.edit().putInt("tb2_volume", v).commit(); }
 
+    /** Clears without copying what they overwrite, and with the GPU's hierarchical depth. */
+    public boolean fastClears() { return prefs.getBoolean("fast_clears", true); }
+    public void setFastClears(boolean v) { prefs.edit().putBoolean("fast_clears", v).commit(); }
+
     /** The game's background blur (depth of field). */
     public boolean blur() { return prefs.getBoolean("tb2_blur", true); }
     public void setBlur(boolean v) { prefs.edit().putBoolean("tb2_blur", v).commit(); }
@@ -139,6 +143,7 @@ public final class GraphicsSettings {
         m.put("draw_resolution_scale_x", Integer.toString(resolutionScale()));
         m.put("draw_resolution_scale_y", Integer.toString(resolutionScale()));
         m.put("vsync", Boolean.toString(vsync()));
+        m.put("vulkan_fast_clears", Boolean.toString(fastClears()));
         m.put("present_fsr_sharpness_reduction", "0");  // as sharp as it goes
         m.put("present_effect", presentEffect());
         m.put("video_mode_width", Integer.toString(videoWidth()));

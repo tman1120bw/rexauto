@@ -162,6 +162,9 @@ final class TitleMenu extends Dialog {
                 new String[]{"From preset", "Off", "2x", "4x", "8x", "16x"},
                 () -> { for (int i = 0; i < af.length; i++) if (af[i] == gs.anisotropy()) return i; return 0; },
                 i -> gs.setAnisotropy(af[i]));
+        choice("Graphics shortcuts", "Skips work that shouldn't be visible. Turn it off if you see glitches. "
+                        + NEXT_START,
+                onOff, () -> gs.fastClears() ? 1 : 0, i -> gs.setFastClears(i == 1));
         final String[] presets = {"performance", "balanced", "accuracy"};
         choice("Performance preset", "Balanced or Accuracy can fix graphics glitches, at a cost in speed. "
                         + NEXT_START,

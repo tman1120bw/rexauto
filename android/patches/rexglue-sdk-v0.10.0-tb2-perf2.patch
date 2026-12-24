@@ -10,6 +10,90 @@ index 5a9d6ac2..7386df07 100644
    std::queue<std::function<void()>> pending_fns_;
  
    // MicroEngine binary from PM4_ME_INIT
+diff --git a/include/rex/graphics/pipeline/render_target/cache.h b/include/rex/graphics/pipeline/render_target/cache.h
+index 3bbd52e7..74ef6aba 100644
+--- a/include/rex/graphics/pipeline/render_target/cache.h
++++ b/include/rex/graphics/pipeline/render_target/cache.h
+@@ -10,6 +10,8 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <bitset>
++#include <array>
+ #include <cmath>
+ #include <cstdint>
+ #include <functional>
+@@ -171,6 +173,17 @@ class RenderTargetCache {
+ 
+   virtual void BeginFrame();
+ 
++  // Before Update: whether the pixel shader, if any, writes every pixel it is run for,
++  // and nothing but the color.
++  void SetNextUpdateCoversAllPixels(bool covers_all_pixels) {
++    next_update_covers_all_pixels_ = covers_all_pixels;
++  }
++  // If the draw in the last update was a single rectangle, where it is in guest pixels
++  // (x0, y0, x1, y1), otherwise null.
++  const uint32_t* last_update_rectangle() const {
++    return last_update_rectangle_valid_ ? last_update_rectangle_ : nullptr;
++  }
++
+   virtual bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
+                       uint32_t normalized_color_mask, const Shader& vertex_shader);
+ 
+@@ -487,6 +500,21 @@ class RenderTargetCache {
+   // false).
+   virtual bool IsHostDepthEncodingDifferent(xenos::DepthRenderTargetFormat format) const = 0;
+ 
++  // Clears done with draws, without transferring what they overwrite. The implementation
++  // must honor last_update_clear_rectangle and last_update_depth_image_clear.
++  bool fast_clears_enabled_ = false;
++  // If not null, the draw overwrites everything in this rectangle, and the transfers
++  // of the last update don't need to cover it (are to be called with it as the cutout).
++  const Transfer::Rectangle* last_update_clear_rectangle() const {
++    return last_update_clear_rectangle_valid_ ? &last_update_clear_rectangle_ : nullptr;
++  }
++  // Whether instead of transfers, all of the depth render target must be cleared to a
++  // value (in the guest D24S8 format).
++  bool last_update_depth_image_clear(uint32_t& value_out) const {
++    value_out = last_update_depth_image_clear_value_;
++    return last_update_depth_image_clear_;
++  }
++
+   void ResetAccumulatedRenderTargets() { are_accumulated_render_targets_valid_ = false; }
+   RenderTarget* const* last_update_accumulated_render_targets() const {
+     assert_true(GetPath() == Path::kHostRenderTargets);
+@@ -684,6 +712,30 @@ class RenderTargetCache {
+   // render targets. They are reordered so for one source, all transfers are
+   // consecutive in the array.
+   std::vector<Transfer> last_update_transfers_[1 + xenos::kMaxColorRenderTargets];
++
++  // Finds out if the draw is a rectangle, and if it overwrites everything in it.
++  void AnalyzeRectangle(reg::RB_DEPTHCONTROL normalized_depth_control,
++                        uint32_t normalized_color_mask, uint32_t rts_used_bits,
++                        const Shader& vertex_shader);
++  bool IsOwnedOutside(RenderTargetKey key, uint32_t start_tiles, uint32_t end_tiles) const;
++  void ForgetDepthConstant(uint32_t base_tiles, uint32_t length_tiles);
++  void SetDepthConstant(const RenderTargetKey& key, uint32_t length_tiles,
++                        const Transfer::Rectangle& rectangle, uint32_t value);
++
++  bool next_update_covers_all_pixels_ = false;
++  bool last_update_rectangle_valid_ = false;
++  // Everything the rectangle may touch, x0, y0, x1, y1 in guest pixels.
++  uint32_t last_update_rectangle_[4] = {};
++  bool last_update_clear_rectangle_valid_ = false;
++  Transfer::Rectangle last_update_clear_rectangle_ = {};
++  // The value written to depth by the clear rectangle if it's known exactly.
++  bool clear_depth_known_ = false;
++  uint32_t clear_depth_value_ = 0;
++  bool last_update_depth_image_clear_ = false;
++  uint32_t last_update_depth_image_clear_value_ = 0;
++  // EDRAM tiles where the owner is a D24S8 depth buffer with one value everywhere.
++  std::bitset<xenos::kEdramTileCount> depth_constant_known_;
++  std::array<uint32_t, xenos::kEdramTileCount> depth_constant_ = {};
+ };
+ 
+ }  // namespace rex::graphics
 diff --git a/include/rex/graphics/pipeline/shader/spirv_builder.h b/include/rex/graphics/pipeline/shader/spirv_builder.h
 index dbd6b017..e4af3d08 100644
 --- a/include/rex/graphics/pipeline/shader/spirv_builder.h
@@ -70,6 +154,47 @@ index 585f2b25..7162b71b 100644
    // Log2 of invalidation granularity (the system page size, but the dependency
    // on it is not hard - the access callback takes a range as an argument, and
    // touched pages of the buffer of this size will be invalidated).
+diff --git a/include/rex/graphics/util/draw_extent_estimator.h b/include/rex/graphics/util/draw_extent_estimator.h
+index e5e4908a..85084698 100644
+--- a/include/rex/graphics/util/draw_extent_estimator.h
++++ b/include/rex/graphics/util/draw_extent_estimator.h
+@@ -31,6 +31,16 @@ class DrawExtentEstimator {
+   uint32_t EstimateVertexMaxY(const Shader& vertex_shader);
+   uint32_t EstimateMaxY(bool try_to_estimate_vertex_max_y, const Shader& vertex_shader);
+ 
++  struct ScreenRectangle {
++    // In guest pixels, before the scissor.
++    float x0, y0, x1, y1;
++    // After the viewport transform, the same in all corners.
++    float z;
++  };
++  // If the current draw is one axis-aligned rectangle at a constant depth - as clears
++  // and full-screen passes are - returns where it is.
++  bool GetSingleRectangle(const Shader& vertex_shader, ScreenRectangle& rectangle_out);
++
+  private:
+   class PositionYExportSink : public ShaderInterpreter::ExportSink {
+    public:
+@@ -56,6 +66,19 @@ class DrawExtentEstimator {
+     std::optional<uint32_t> vertex_kill_;
+   };
+ 
++  class PositionExportSink : public ShaderInterpreter::ExportSink {
++   public:
++    void Export(ucode::ExportRegister export_register, const float* value,
++                uint32_t value_mask) override;
++    void Reset() {
++      position_mask = 0;
++      killed = false;
++    }
++    float position[4] = {};
++    uint32_t position_mask = 0;
++    bool killed = false;
++  };
++
+   const RegisterFile& register_file_;
+   const memory::Memory& memory_;
+ 
 diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
 index 696ff481..b7c34d53 100644
 --- a/include/rex/graphics/vulkan/command_processor.h
@@ -153,7 +278,7 @@ index 696ff481..b7c34d53 100644
    // Currently bound graphics pipeline, either from the pipeline cache (with
    // potentially deferred creation - current_external_graphics_pipeline_ is
 diff --git a/include/rex/graphics/vulkan/deferred_command_buffer.h b/include/rex/graphics/vulkan/deferred_command_buffer.h
-index 9d2a8485..49304f21 100644
+index 9d2a8485..e5ec0a26 100644
 --- a/include/rex/graphics/vulkan/deferred_command_buffer.h
 +++ b/include/rex/graphics/vulkan/deferred_command_buffer.h
 @@ -49,6 +49,8 @@ class DeferredCommandBuffer {
@@ -165,7 +290,25 @@ index 9d2a8485..49304f21 100644
      args.clear_value_count = clear_value_count;
      args.contents = contents;
      if (clear_value_count) {
-@@ -263,6 +265,13 @@ class DeferredCommandBuffer {
+@@ -164,6 +166,17 @@ class DeferredCommandBuffer {
+                 sizeof(VkImageSubresourceRange) * range_count);
+   }
+ 
++  void CmdVkClearDepthStencilImage(VkImage image, VkImageLayout image_layout,
++                                   const VkClearDepthStencilValue& depth_stencil,
++                                   const VkImageSubresourceRange& range) {
++    auto& args = *reinterpret_cast<ArgsVkClearDepthStencilImage*>(WriteCommand(
++        Command::kVkClearDepthStencilImage, sizeof(ArgsVkClearDepthStencilImage)));
++    args.image = image;
++    args.image_layout = image_layout;
++    args.depth_stencil = depth_stencil;
++    args.range = range;
++  }
++
+   VkBufferCopy* CmdCopyBufferEmplace(VkBuffer src_buffer, VkBuffer dst_buffer,
+                                      uint32_t region_count) {
+     const size_t header_size = rex::align(sizeof(ArgsVkCopyBuffer), alignof(VkBufferCopy));
+@@ -263,6 +276,13 @@ class DeferredCommandBuffer {
  
    // Dynamic rendering (VK_KHR_dynamic_rendering / Vulkan 1.3).
    void CmdVkBeginRendering(const VkRenderingInfo* rendering_info);
@@ -179,7 +322,7 @@ index 9d2a8485..49304f21 100644
    void CmdVkEndRendering() { WriteCommand(Command::kVkEndRendering, 0); }
  
    void CmdVkResetQueryPool(VkQueryPool query_pool, uint32_t first_query, uint32_t query_count) {
-@@ -273,6 +282,14 @@ class DeferredCommandBuffer {
+@@ -273,6 +293,14 @@ class DeferredCommandBuffer {
      args.query_count = query_count;
    }
  
@@ -194,7 +337,15 @@ index 9d2a8485..49304f21 100644
    // pNext of all barriers must be null.
    void CmdVkPipelineBarrier(VkPipelineStageFlags src_stage_mask,
                              VkPipelineStageFlags dst_stage_mask, VkDependencyFlags dependency_flags,
-@@ -374,6 +391,7 @@ class DeferredCommandBuffer {
+@@ -361,6 +389,7 @@ class DeferredCommandBuffer {
+     kVkBindVertexBuffers,
+     kVkClearAttachments,
+     kVkClearColorImage,
++    kVkClearDepthStencilImage,
+     kVkCopyBuffer,
+     kVkCopyBufferToImage,
+     kVkCopyQueryPoolResults,
+@@ -374,6 +403,7 @@ class DeferredCommandBuffer {
      kVkPipelineBarrier,
      kVkPushConstants,
      kVkResetQueryPool,
@@ -202,7 +353,21 @@ index 9d2a8485..49304f21 100644
      kVkSetBlendConstants,
      kVkSetDepthBias,
      kVkSetScissor,
-@@ -526,6 +544,12 @@ class DeferredCommandBuffer {
+@@ -467,6 +497,13 @@ class DeferredCommandBuffer {
+     static_assert(alignof(VkImageSubresourceRange) <= alignof(uintmax_t));
+   };
+ 
++  struct ArgsVkClearDepthStencilImage {
++    VkImage image;
++    VkImageLayout image_layout;
++    VkClearDepthStencilValue depth_stencil;
++    VkImageSubresourceRange range;
++  };
++
+   struct ArgsVkCopyBuffer {
+     VkBuffer src_buffer;
+     VkBuffer dst_buffer;
+@@ -526,6 +563,12 @@ class DeferredCommandBuffer {
      uint32_t query_count;
    };
  
@@ -215,7 +380,7 @@ index 9d2a8485..49304f21 100644
    struct ArgsVkPipelineBarrier {
      VkPipelineStageFlags src_stage_mask;
      VkPipelineStageFlags dst_stage_mask;
-@@ -583,6 +607,8 @@ class DeferredCommandBuffer {
+@@ -583,6 +626,8 @@ class DeferredCommandBuffer {
  
    // uintmax_t to ensure uint64_t and pointer alignment of all structures.
    std::vector<uintmax_t> command_stream_;
@@ -389,7 +554,7 @@ index cf0e3d19..cda453d4 100644
    // assignment decides how many the guest sees.
    std::vector<ControllerState> controllers_;
 diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
-index 2d545427..4d074167 100644
+index 2d545427..a34d8dcd 100644
 --- a/include/rex/ui/presenter.h
 +++ b/include/rex/ui/presenter.h
 @@ -13,6 +13,7 @@
@@ -413,7 +578,20 @@ index 2d545427..4d074167 100644
  
    // Total number of guest frames produced (incremented on each successful
    // RefreshGuestOutput call). Can be read from any thread to compute the
-@@ -850,6 +857,10 @@ class Presenter {
+@@ -380,6 +387,12 @@ class Presenter {
+   void RequestUIPaintFromUIThread();
+ 
+  protected:
++  // While presenting: when the image should appear on the screen, in steady_clock
++  // nanoseconds, or 0 for as soon as possible.
++  int64_t desired_present_time_ns() const {
++    return desired_present_time_ns_.load(std::memory_order_relaxed);
++  }
++
+   enum class PaintResult {
+     kPresented,
+     kPresentedSuboptimal,
+@@ -850,6 +863,10 @@ class Presenter {
    // has been successfully sent to the OS presentation at least.
    PaintResult PaintAndPresent(bool execute_ui_drawers);
  
@@ -424,7 +602,7 @@ index 2d545427..4d074167 100644
    void HandleUIDrawersChangeFromUIThread(bool drawers_were_empty);
  
    bool AreUITicksNeededFromUIThread() const {
-@@ -1059,6 +1070,21 @@ class Presenter {
+@@ -1059,6 +1076,22 @@ class Presenter {
  
    std::thread dxgi_ui_tick_thread_;
  #endif  // XE_PLATFORM
@@ -436,6 +614,7 @@ index 2d545427..4d074167 100644
 +  std::chrono::steady_clock::time_point guest_output_pacing_vblank_time_{};
 +  std::chrono::steady_clock::duration guest_output_pacing_vblank_period_{};
 +  bool guest_output_pacing_shutdown_ = false;
++  std::atomic<int64_t> desired_present_time_ns_{0};
 +  std::atomic<bool> guest_output_paced_frame_pending_{false};
 +  // steady_clock ticks when the pending frame was submitted, for the pacing log.
 +  std::atomic<int64_t> guest_output_paced_frame_arrival_{0};
@@ -472,11 +651,31 @@ index 9d0d5071..a683d928 100644
    TypeIndex GetType() const override { return kTypeIndex_AndroidNativeWindow; }
    ANativeWindow* window() const { return window_; }
  
+diff --git a/include/rex/ui/vulkan/device.h b/include/rex/ui/vulkan/device.h
+index 947817fe..f6b5cf00 100644
+--- a/include/rex/ui/vulkan/device.h
++++ b/include/rex/ui/vulkan/device.h
+@@ -182,6 +182,7 @@ class VulkanDevice {
+   // `ext_major_minor_` prefix rather than `ext_`).
+   struct Extensions {
+     bool ext_KHR_swapchain = false;                     // #2
++    bool ext_GOOGLE_display_timing = false;             // #93
+     bool ext_1_1_KHR_dedicated_allocation = false;      // #128
+     bool ext_EXT_shader_stencil_export = false;         // #141
+     bool ext_1_1_KHR_get_memory_requirements2 = false;  // #147
 diff --git a/include/rex/ui/vulkan/functions/device_1_0.inc b/include/rex/ui/vulkan/functions/device_1_0.inc
-index aa55a4a2..3de3e96d 100644
+index aa55a4a2..4600c874 100644
 --- a/include/rex/ui/vulkan/functions/device_1_0.inc
 +++ b/include/rex/ui/vulkan/functions/device_1_0.inc
-@@ -82,3 +82,8 @@ XE_UI_VULKAN_FUNCTION(vkQueueSubmit)
+@@ -12,6 +12,7 @@ XE_UI_VULKAN_FUNCTION(vkCmdBindPipeline)
+ XE_UI_VULKAN_FUNCTION(vkCmdBindVertexBuffers)
+ XE_UI_VULKAN_FUNCTION(vkCmdClearAttachments)
+ XE_UI_VULKAN_FUNCTION(vkCmdClearColorImage)
++XE_UI_VULKAN_FUNCTION(vkCmdClearDepthStencilImage)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyBuffer)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyBufferToImage)
+ XE_UI_VULKAN_FUNCTION(vkCmdCopyImageToBuffer)
+@@ -82,3 +83,8 @@ XE_UI_VULKAN_FUNCTION(vkQueueSubmit)
  XE_UI_VULKAN_FUNCTION(vkUnmapMemory)
  XE_UI_VULKAN_FUNCTION(vkUpdateDescriptorSets)
  XE_UI_VULKAN_FUNCTION(vkWaitForFences)
@@ -612,10 +811,132 @@ index 4890023b..a3c8c63c 100644
          }
          rex::thread::SyncMemory();
 diff --git a/src/graphics/graphics_system.cpp b/src/graphics/graphics_system.cpp
-index 1d7b2db3..7ebe5eee 100644
+index 1d7b2db3..01efab45 100644
 --- a/src/graphics/graphics_system.cpp
 +++ b/src/graphics/graphics_system.cpp
-@@ -184,6 +184,15 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
+@@ -12,12 +12,16 @@
+ #include <rex/graphics/graphics_system.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cctype>
++#include <chrono>
++#include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <functional>
+ #include <memory>
+ #include <mutex>
++#include <thread>
+ #include <utility>
+ 
+ #include <rex/cvar.h>
+@@ -32,6 +36,10 @@
+ #include <rex/ui/window.h>
+ #include <rex/ui/windowed_app_context.h>
+ 
++#if REX_PLATFORM_ANDROID
++#include <dlfcn.h>
++#endif
++
+ REXCVAR_DEFINE_STRING(swap_post_effect, "none", "GPU", "Swap post effect: none, fxaa, fxaa_extreme")
+     .allowed({"none", "fxaa", "fxaa_extreme"})
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+@@ -57,6 +65,83 @@ rex::graphics::CommandProcessor::SwapPostEffect ParseSwapPostEffect(
+   }
+   return rex::graphics::CommandProcessor::SwapPostEffect::kNone;
+ }
++
++#if REX_PLATFORM_ANDROID
++// When the display refreshes, from AChoreographer. The functions are looked up at run
++// time as this library isn't linked to libandroid.
++class DisplayVsync {
++ public:
++  DisplayVsync() : thread_([this]() { Run(); }) {}
++  ~DisplayVsync() {
++    running_.store(false);
++    thread_.join();
++  }
++  // CLOCK_MONOTONIC (steady_clock) nanoseconds, false if not known or stale.
++  bool Get(int64_t& time_ns_out, int64_t& period_ns_out) const {
++    time_ns_out = time_ns_.load(std::memory_order_relaxed);
++    period_ns_out = period_ns_.load(std::memory_order_relaxed);
++    return time_ns_out && period_ns_out && NowNs() - time_ns_out < 200000000;
++  }
++  static int64_t NowNs() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++  }
++
++ private:
++  using FrameCallback = void (*)(int64_t frame_time_ns, void* data);
++  static void OnFrame(int64_t frame_time_ns, void* data) {
++    auto& self = *static_cast<DisplayVsync*>(data);
++    int64_t last = self.time_ns_.load(std::memory_order_relaxed);
++    int64_t interval = frame_time_ns - last;
++    // Missed callbacks make multiples of the period: only take plausible ones.
++    if (last && interval > 6000000 && interval < 25000000) {
++      int64_t period = self.period_ns_.load(std::memory_order_relaxed);
++      self.period_ns_.store(
++          (period && std::abs(interval - period) < period / 4) ? period + (interval - period) / 32
++                                                               : interval,
++          std::memory_order_relaxed);
++    }
++    self.time_ns_.store(frame_time_ns, std::memory_order_relaxed);
++    if (self.running_.load(std::memory_order_relaxed)) {
++      self.post_(self.choreographer_, OnFrame, data);
++    }
++  }
++  void Run() {
++    rex::thread::set_current_thread_name("Display VSync");
++    void* library = dlopen("libandroid.so", RTLD_NOW);
++    if (!library) {
++      return;
++    }
++    auto prepare = reinterpret_cast<void* (*)(int)>(dlsym(library, "ALooper_prepare"));
++    auto poll = reinterpret_cast<int (*)(int, int*, int*, void**)>(
++        dlsym(library, "ALooper_pollOnce"));
++    auto get_instance =
++        reinterpret_cast<void* (*)()>(dlsym(library, "AChoreographer_getInstance"));
++    post_ = reinterpret_cast<void (*)(void*, FrameCallback, void*)>(
++        dlsym(library, "AChoreographer_postFrameCallback64"));  // Android 10+
++    if (!prepare || !poll || !get_instance || !post_) {
++      return;
++    }
++    prepare(0);
++    choreographer_ = get_instance();
++    if (!choreographer_) {
++      return;
++    }
++    post_(choreographer_, OnFrame, this);
++    while (running_.load(std::memory_order_relaxed)) {
++      poll(100, nullptr, nullptr, nullptr);
++    }
++  }
++
++  std::atomic<bool> running_{true};
++  std::atomic<int64_t> time_ns_{0};
++  std::atomic<int64_t> period_ns_{0};
++  void (*post_)(void*, FrameCallback, void*) = nullptr;
++  void* choreographer_ = nullptr;
++  std::thread thread_;
++};
++#endif  // REX_PLATFORM_ANDROID
+ }  // namespace
+ 
+ namespace rex::graphics {
+@@ -170,6 +255,9 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
+             std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
+         uint64_t no_vsync_interval_ticks = std::max(uint64_t(1), guest_tick_frequency / 1000);
+         uint64_t last_frame_time = chrono::Clock::QueryGuestTickCount();
++#if REX_PLATFORM_ANDROID
++        DisplayVsync display_vsync;
++#endif
+         while (vsync_worker_running_) {
+           uint64_t interval_ticks =
+               REXCVAR_GET(vsync) ? vsync_interval_ticks : no_vsync_interval_ticks;
+@@ -184,10 +272,49 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
              }
            }
            uint64_t current_time = chrono::Clock::QueryGuestTickCount();
@@ -631,7 +952,41 @@ index 1d7b2db3..7ebe5eee 100644
            while (current_time - last_frame_time >= interval_ticks) {
              MarkVblank();
              last_frame_time += interval_ticks;
-@@ -215,6 +224,9 @@ void GraphicsSystem::Shutdown() {
+           }
++#if REX_PLATFORM_ANDROID
++          // Follow the display. On a clock of its own the guest vblank drifts through the
++          // display's, and whenever the two are close, frames are shown unevenly.
++          int64_t display_time_ns, display_period_ns;
++          if (REXCVAR_GET(vsync) && chrono::Clock::guest_time_scalar() == 1.0 &&
++              display_vsync.Get(display_time_ns, display_period_ns)) {
++            const int64_t interval_ns =
++                int64_t(double(interval_ticks) * 1e9 / double(guest_tick_frequency));
++            // The same rate, or a whole fraction of it (a 120 Hz screen, a capped guest).
++            const int64_t refreshes =
++                std::max(int64_t(1), (interval_ns + display_period_ns / 2) / display_period_ns);
++            if (std::abs(interval_ns - refreshes * display_period_ns) < interval_ns / 50) {
++              const int64_t since_tick_ns =
++                  int64_t(double(int64_t(current_time - last_frame_time)) * 1e9 /
++                          double(guest_tick_frequency));
++              const int64_t tick_ns = DisplayVsync::NowNs() - since_tick_ns;
++              int64_t error_ns = (tick_ns - display_time_ns) % display_period_ns;
++              if (error_ns > display_period_ns / 2) {
++                error_ns -= display_period_ns;
++              } else if (error_ns < -display_period_ns / 2) {
++                error_ns += display_period_ns;
++              }
++              // At most 0.2 ms at a time, that nobody can see or hear.
++              const int64_t correction_ns =
++                  std::clamp(error_ns / 8, int64_t(-200000), int64_t(200000));
++              last_frame_time -=
++                  int64_t(double(correction_ns) * double(guest_tick_frequency) / 1e9);
++            }
++          }
++#endif
+           // When time scalar > 1 (fast-forward), yield instead of sleeping
+           // to allow vblanks to fire as fast as the guest clock advances.
+           if (chrono::Clock::guest_time_scalar() > 1.0) {
+@@ -215,6 +342,9 @@ void GraphicsSystem::Shutdown() {
      vsync_worker_thread_->Wait(0, 0, 0, nullptr);
      vsync_worker_thread_.reset();
    }
@@ -641,6 +996,303 @@ index 1d7b2db3..7ebe5eee 100644
  
    if (presenter_) {
      if (app_context_) {
+diff --git a/src/graphics/pipeline/render_target/cache.cpp b/src/graphics/pipeline/render_target/cache.cpp
+index 953c5fd4..2e37f2de 100644
+--- a/src/graphics/pipeline/render_target/cache.cpp
++++ b/src/graphics/pipeline/render_target/cache.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cmath>
+ #include <cstring>
+ #include <iterator>
+ #include <tuple>
+@@ -342,6 +343,7 @@ void RenderTargetCache::InitializeCommon() {
+ 
+ void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
+   ownership_ranges_.clear();
++  depth_constant_known_.reset();
+   if (!shutting_down) {
+     ownership_ranges_.emplace(std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
+                               std::forward_as_tuple(xenos::kEdramTileCount, RenderTargetKey(),
+@@ -539,6 +541,10 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+     }
+   }
+ 
++  last_update_rectangle_valid_ = false;
++  last_update_clear_rectangle_valid_ = false;
++  last_update_depth_image_clear_ = false;
++
+   if (!depth_and_color_rts_used_bits) {
+     // Nothing to bind, don't waste time on things like memexport-only draws -
+     // just check if old bindings can still be used.
+@@ -564,6 +570,9 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+     return true;
+   }
+ 
++  AnalyzeRectangle(normalized_depth_control, normalized_color_mask, depth_and_color_rts_used_bits,
++                   vertex_shader);
++
+   // Estimate height used by render targets (for color for writes, for depth /
+   // stencil for both reads and writes) from various sources.
+   uint32_t height_used =
+@@ -573,6 +582,9 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+                        ? REXCVAR_GET(execute_unclipped_draw_vs_on_cpu_for_psi_render_backend)
+                        : true,
+                    vertex_shader));
++  if (last_update_rectangle_valid_) {
++    height_used = std::min(height_used, last_update_rectangle_[3]);
++  }
+ 
+   // Sorted by EDRAM base and then by index in the pipeline - for simplicity,
+   // treat render targets placed closer to the end of the EDRAM as truncating
+@@ -686,8 +698,46 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+   for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
+     const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
+     uint32_t rt_bit_index = rt_base_index.second;
+-    ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
+-                    interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index]);
++    const RenderTargetKey& rt_key = rt_keys[rt_bit_index];
++    uint32_t rt_length_tiles = rt_lengths_tiles[i];
++    if (!fast_clears_enabled_) {
++      ChangeOwnership(rt_key, 0, rt_length_tiles,
++                      interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index]);
++      continue;
++    }
++    uint32_t rt_end_tiles = rt_key.base_tiles + rt_length_tiles;
++    if (!rt_bit_index && !last_update_clear_rectangle_valid_ && rt_length_tiles &&
++        rt_end_tiles <= xenos::kEdramTileCount &&
++        rt_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24S8 &&
++        !IsHostDepthEncodingDifferent(rt_key.GetDepthFormat()) &&
++        depth_constant_known_[rt_key.base_tiles]) {
++      // If a cleared depth buffer goes on as another one - usually cleared with 4x MSAA
++      // because it's faster, then drawn to without it - clear the new one the way the
++      // host likes most rather than copying every pixel. Adreno has hierarchical depth
++      // only after a clear of the whole image, and none after a copy.
++      uint32_t value = depth_constant_[rt_key.base_tiles];
++      bool same = true;
++      for (uint32_t tile = rt_key.base_tiles + 1; same && tile < rt_end_tiles; ++tile) {
++        same = depth_constant_known_[tile] && depth_constant_[tile] == value;
++      }
++      if (same && WouldOwnershipChangeRequireTransfers(rt_key, 0, rt_length_tiles) &&
++          !IsOwnedOutside(rt_key, rt_key.base_tiles, rt_end_tiles)) {
++        last_update_depth_image_clear_ = true;
++        last_update_depth_image_clear_value_ = value;
++      }
++    }
++    ChangeOwnership(rt_key, 0, rt_length_tiles,
++                    (!rt_bit_index && last_update_depth_image_clear_)
++                        ? nullptr
++                        : &last_update_transfers_[rt_bit_index],
++                    last_update_clear_rectangle());
++    if (rt_bit_index || normalized_depth_control.stencil_enable ||
++        (normalized_depth_control.z_enable && normalized_depth_control.z_write_enable)) {
++      ForgetDepthConstant(rt_key.base_tiles, rt_length_tiles);
++    }
++    if (!rt_bit_index && last_update_clear_rectangle_valid_ && clear_depth_known_) {
++      SetDepthConstant(rt_key, rt_length_tiles, last_update_clear_rectangle_, clear_depth_value_);
++    }
+   }
+ 
+   if (interlock_barrier_only) {
+@@ -1121,9 +1171,196 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
+     ChangeOwnership(color_render_target_key, color_clear_start_tiles_base_relative,
+                     color_clear_length_tiles, &color_transfers_out, &clear_rectangle);
+   }
++  if (fast_clears_enabled_) {
++    if (depth_render_target) {
++      ForgetDepthConstant(depth_render_target_key.base_tiles + depth_clear_start_tiles_base_relative,
++                          depth_clear_length_tiles);
++      if (depth_render_target_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24S8 &&
++          !color_render_target) {
++        SetDepthConstant(depth_render_target_key,
++                         depth_clear_start_tiles_base_relative + depth_clear_length_tiles,
++                         clear_rectangle, resolve_info.rb_depth_clear);
++      }
++    }
++    if (color_render_target) {
++      ForgetDepthConstant(color_render_target_key.base_tiles + color_clear_start_tiles_base_relative,
++                          color_clear_length_tiles);
++    }
++  }
+   return true;
+ }
+ 
++void RenderTargetCache::AnalyzeRectangle(reg::RB_DEPTHCONTROL normalized_depth_control,
++                                         uint32_t normalized_color_mask, uint32_t rts_used_bits,
++                                         const Shader& vertex_shader) {
++  clear_depth_known_ = false;
++  if (!fast_clears_enabled_) {
++    return;
++  }
++  DrawExtentEstimator::ScreenRectangle rectangle;
++  if (!draw_extent_estimator_.GetSingleRectangle(vertex_shader, rectangle)) {
++    return;
++  }
++  const RegisterFile& regs = register_file();
++  auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
++  auto clamp = [](float value) {
++    return uint32_t(
++        std::min(std::max(value, 0.0f), float(xenos::kTexture2DCubeMaxWidthHeight)));
++  };
++  // Everything that it can touch.
++  last_update_rectangle_[0] = clamp(std::floor(rectangle.x0));
++  last_update_rectangle_[1] = clamp(std::floor(rectangle.y0));
++  last_update_rectangle_[2] = clamp(std::ceil(rectangle.x1));
++  last_update_rectangle_[3] = clamp(std::ceil(rectangle.y1));
++  last_update_rectangle_valid_ = true;
++
++  // The rest is about whether it overwrites everything there.
++  if (!next_update_covers_all_pixels_) {
++    return;
++  }
++  auto rb_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
++  if ((rb_colorcontrol.alpha_test_enable &&
++       rb_colorcontrol.alpha_func != xenos::CompareFunction::kAlways) ||
++      rb_colorcontrol.alpha_to_mask_enable) {
++    return;
++  }
++  uint32_t sample_mask =
++      (uint32_t(1) << (uint32_t(1) << uint32_t(rb_surface_info.msaa_samples))) - 1;
++  if ((regs[XE_GPU_REG_PA_SC_AA_MASK] & sample_mask) != sample_mask) {
++    return;
++  }
++  bool clear_depth_known = false;
++  uint32_t clear_depth_value = 0;
++  if (rts_used_bits & 1) {
++    if (!normalized_depth_control.z_enable || !normalized_depth_control.z_write_enable ||
++        normalized_depth_control.zfunc != xenos::CompareFunction::kAlways ||
++        !(rectangle.z >= 0.0f && rectangle.z <= 1.0f)) {
++      return;
++    }
++    // A stencil that isn't cleared along with the depth is left undefined: games that use
++    // it clear both.
++    uint32_t stencil = 0;
++    if (normalized_depth_control.stencil_enable) {
++      auto stencil_ref_mask = regs.Get<reg::RB_STENCILREFMASK>();
++      if (normalized_depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
++          stencil_ref_mask.stencilwritemask != 0xFF) {
++        return;
++      }
++      switch (normalized_depth_control.stencilzpass) {
++        case xenos::StencilOp::kReplace:
++          stencil = stencil_ref_mask.stencilref;
++          break;
++        case xenos::StencilOp::kZero:
++          break;
++        default:
++          return;
++      }
++    }
++    if (regs.Get<reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24S8 &&
++        (rectangle.z == 0.0f || rectangle.z == 1.0f)) {
++      clear_depth_known = true;
++      clear_depth_value = (rectangle.z == 0.0f ? 0 : UINT32_C(0xFFFFFF00)) | stencil;
++    }
++  }
++  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
++    if (!(rts_used_bits & (uint32_t(1) << (1 + i)))) {
++      continue;
++    }
++    if (((normalized_color_mask >> (4 * i)) & 0b1111) != 0b1111 ||
++        (regs[reg::RB_BLENDCONTROL::rt_register_indices[i]] & 0x1FFF1FFF) != 0x00010001) {
++      return;
++    }
++  }
++
++  // Only whole pixels. With MSAA the outermost samples are 1/8 from the edges.
++  bool msaa = rb_surface_info.msaa_samples != xenos::MsaaSamples::k1X;
++  float margin = msaa ? 0.125f : 0.5f;
++  float x0 = std::ceil(rectangle.x0 - margin), y0 = std::ceil(rectangle.y0 - margin);
++  float x1 = msaa ? std::floor(rectangle.x1 + margin) : std::ceil(rectangle.x1 - margin);
++  float y1 = msaa ? std::floor(rectangle.y1 + margin) : std::ceil(rectangle.y1 - margin);
++  if (!regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable) {
++    // Clipped to the viewport, which includes offsets in the same way as the rectangle.
++    auto pa_cl_vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
++    if (!pa_cl_vte_cntl.vport_x_scale_ena || !pa_cl_vte_cntl.vport_y_scale_ena ||
++        !pa_cl_vte_cntl.vport_x_offset_ena || !pa_cl_vte_cntl.vport_y_offset_ena) {
++      return;
++    }
++    float add_x = 0.0f, add_y = 0.0f;
++    if (regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable) {
++      auto pa_sc_window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
++      add_x = float(pa_sc_window_offset.window_x_offset);
++      add_y = float(pa_sc_window_offset.window_y_offset);
++    }
++    float center_x = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET) + add_x;
++    float center_y = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET) + add_y;
++    float half_x = std::abs(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE));
++    float half_y = std::abs(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE));
++    x0 = std::max(x0, std::ceil(center_x - half_x));
++    y0 = std::max(y0, std::ceil(center_y - half_y));
++    x1 = std::min(x1, std::floor(center_x + half_x));
++    y1 = std::min(y1, std::floor(center_y + half_y));
++  }
++  draw_util::Scissor scissor;
++  draw_util::GetScissor(regs, scissor);
++  uint32_t left = std::max(clamp(x0), scissor.offset[0]);
++  uint32_t top = std::max(clamp(y0), scissor.offset[1]);
++  uint32_t right = std::min(clamp(x1), scissor.offset[0] + scissor.extent[0]);
++  uint32_t bottom = std::min(clamp(y1), scissor.offset[1] + scissor.extent[1]);
++  if (left >= right || top >= bottom) {
++    return;
++  }
++  last_update_clear_rectangle_.x_pixels = left;
++  last_update_clear_rectangle_.y_pixels = top;
++  last_update_clear_rectangle_.width_pixels = right - left;
++  last_update_clear_rectangle_.height_pixels = bottom - top;
++  last_update_clear_rectangle_valid_ = true;
++  clear_depth_known_ = clear_depth_known;
++  clear_depth_value_ = clear_depth_value;
++}
++
++bool RenderTargetCache::IsOwnedOutside(RenderTargetKey key, uint32_t start_tiles,
++                                       uint32_t end_tiles) const {
++  for (const auto& [range_start, range] : ownership_ranges_) {
++    if (range.render_target == key && (range_start < start_tiles || range.end_tiles > end_tiles)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++void RenderTargetCache::ForgetDepthConstant(uint32_t base_tiles, uint32_t length_tiles) {
++  for (uint32_t i = 0; i < std::min(length_tiles, xenos::kEdramTileCount); ++i) {
++    depth_constant_known_[(base_tiles + i) & (xenos::kEdramTileCount - 1)] = false;
++  }
++}
++
++void RenderTargetCache::SetDepthConstant(const RenderTargetKey& key, uint32_t length_tiles,
++                                         const Transfer::Rectangle& rectangle, uint32_t value) {
++  uint32_t tile_width =
++      xenos::kEdramTileWidthSamples >> uint32_t(key.msaa_samples >= xenos::MsaaSamples::k4X);
++  uint32_t tile_height =
++      xenos::kEdramTileHeightSamples >> uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X);
++  uint32_t pitch_tiles = key.pitch_tiles_at_32bpp;
++  // Only the tiles that are covered completely.
++  uint32_t column_start = (rectangle.x_pixels + tile_width - 1) / tile_width;
++  uint32_t column_end =
++      std::min((rectangle.x_pixels + rectangle.width_pixels) / tile_width, pitch_tiles);
++  uint32_t row_start = (rectangle.y_pixels + tile_height - 1) / tile_height;
++  uint32_t row_end = (rectangle.y_pixels + rectangle.height_pixels) / tile_height;
++  for (uint32_t row = row_start; row < row_end; ++row) {
++    for (uint32_t column = column_start; column < column_end; ++column) {
++      uint32_t tile = row * pitch_tiles + column;
++      if (tile >= length_tiles || key.base_tiles + tile >= xenos::kEdramTileCount) {
++        // Another render target begins there, or wrapped - not worth tracking.
++        return;
++      }
++      tile += key.base_tiles;
++      depth_constant_known_[tile] = true;
++      depth_constant_[tile] = value;
++    }
++  }
++}
++
+ void RenderTargetCache::PixelShaderInterlockFullEdramBarrierPlaced() {
+   assert_true(GetPath() == Path::kPixelShaderInterlock);
+   // Clear ownership - any overlap of data written before the barrier is safe.
 diff --git a/src/graphics/pipeline/shader/spirv_builder.cpp b/src/graphics/pipeline/shader/spirv_builder.cpp
 index fe0aa4ea..ea92656e 100644
 --- a/src/graphics/pipeline/shader/spirv_builder.cpp
@@ -874,8 +1526,194 @@ index 33c2fbd3..aa7f813b 100644
      return true;
    }
    std::pair<uint32_t, uint32_t> range(start, length);
+diff --git a/src/graphics/util/draw_extent_estimator.cpp b/src/graphics/util/draw_extent_estimator.cpp
+index 3027dc8e..14ab4c10 100644
+--- a/src/graphics/util/draw_extent_estimator.cpp
++++ b/src/graphics/util/draw_extent_estimator.cpp
+@@ -9,6 +9,8 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <cmath>
++#include <cstring>
+ #include <algorithm>
+ #include <cfloat>
+ #include <cstdint>
+@@ -250,6 +252,172 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
+          8;
+ }
+ 
++void DrawExtentEstimator::PositionExportSink::Export(ucode::ExportRegister export_register,
++                                                     const float* value, uint32_t value_mask) {
++  if (export_register == ucode::ExportRegister::kVSPosition) {
++    for (uint32_t i = 0; i < 4; ++i) {
++      if (value_mask & (uint32_t(1) << i)) {
++        position[i] = value[i];
++      }
++    }
++    position_mask |= value_mask;
++  } else if (export_register == ucode::ExportRegister::kVSPointSizeEdgeFlagKillVertex) {
++    if ((value_mask & 0b0100) &&
++        (rex::memory::Reinterpret<uint32_t>(value[2]) & ~(UINT32_C(1) << 31))) {
++      killed = true;
++    }
++  }
++}
++
++bool DrawExtentEstimator::GetSingleRectangle(const Shader& vertex_shader,
++                                             ScreenRectangle& rectangle_out) {
++  const RegisterFile& regs = register_file_;
++  auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
++  if (vgt_draw_initiator.prim_type != xenos::PrimitiveType::kRectangleList ||
++      vgt_draw_initiator.num_indices != 3 ||
++      (vgt_draw_initiator.source_select != xenos::SourceSelect::kDMA &&
++       vgt_draw_initiator.source_select != xenos::SourceSelect::kAutoIndex)) {
++    return false;
++  }
++  if (xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type) &&
++      regs.Get<reg::VGT_OUTPUT_PATH_CNTL>().path_select ==
++          xenos::VGTOutputPath::kTessellationEnable) {
++    return false;
++  }
++  auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
++  if (pa_su_sc_mode_cntl.multi_prim_ib_ena || !vertex_shader.is_ucode_analyzed() ||
++      !ShaderInterpreter::CanInterpretShader(vertex_shader)) {
++    return false;
++  }
++
++  bool is_dma = vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA;
++  bool is_16bit = vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16;
++  auto vgt_dma_size = regs.Get<reg::VGT_DMA_SIZE>();
++  if (is_dma && vgt_dma_size.num_words < 3) {
++    return false;
++  }
++  xenos::Endian index_endian = vgt_dma_size.swap_mode;
++  const uint8_t* indices = nullptr;
++  if (is_dma) {
++    uint32_t index_base = regs[XE_GPU_REG_VGT_DMA_BASE];
++    if (is_16bit) {
++      // The same way as in the primitive processor.
++      if (index_endian == xenos::Endian::k8in32) {
++        index_endian = xenos::Endian::k8in16;
++      } else if (index_endian == xenos::Endian::k16in32) {
++        index_endian = xenos::Endian::kNone;
++      }
++    }
++    index_base &= ~uint32_t(is_16bit ? 1 : 3);
++    indices = reinterpret_cast<const uint8_t*>(memory_.TranslatePhysical(index_base));
++  }
++  uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
++  uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
++  uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
++
++  auto pa_cl_vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
++  float scale[3] = {
++      pa_cl_vte_cntl.vport_x_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE) : 1.0f,
++      pa_cl_vte_cntl.vport_y_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE) : 1.0f,
++      pa_cl_vte_cntl.vport_z_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZSCALE) : 1.0f};
++  float offset[3] = {
++      pa_cl_vte_cntl.vport_x_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET) : 0.0f,
++      pa_cl_vte_cntl.vport_y_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET) : 0.0f,
++      pa_cl_vte_cntl.vport_z_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZOFFSET) : 0.0f};
++
++  float corners[3][3];
++  shader_interpreter_.SetShader(vertex_shader);
++  PositionExportSink sink;
++  shader_interpreter_.SetExportSink(&sink);
++  bool valid = true;
++  for (uint32_t i = 0; i < 3 && valid; ++i) {
++    uint32_t vertex_index = i;
++    if (indices) {
++      if (is_16bit) {
++        uint16_t index;
++        std::memcpy(&index, indices + i * sizeof(index), sizeof(index));
++        vertex_index = index;
++      } else {
++        std::memcpy(&vertex_index, indices + i * sizeof(vertex_index), sizeof(vertex_index));
++      }
++      vertex_index =
++          (is_16bit ? uint32_t(xenos::GpuSwap(uint16_t(vertex_index), index_endian))
++                    : xenos::GpuSwap(vertex_index, index_endian)) &
++          0xFFFFFF;
++    }
++    vertex_index =
++        std::min(max_index, std::max(min_index, (vertex_index + index_offset) & 0xFFFFFF));
++    sink.Reset();
++    shader_interpreter_.temp_registers()[0] = float(vertex_index);
++    shader_interpreter_.Execute();
++    if (sink.killed || (sink.position_mask & 0b0111) != 0b0111) {
++      valid = false;
++      break;
++    }
++    bool has_w = (sink.position_mask & 0b1000) != 0;
++    if ((!pa_cl_vte_cntl.vtx_xy_fmt || !pa_cl_vte_cntl.vtx_z_fmt) &&
++        (!has_w || !(sink.position[3] > 0.0f))) {
++      valid = false;
++      break;
++    }
++    for (uint32_t j = 0; j < 3; ++j) {
++      float value = sink.position[j];
++      if (!(j < 2 ? pa_cl_vte_cntl.vtx_xy_fmt : pa_cl_vte_cntl.vtx_z_fmt)) {
++        value /= sink.position[3];
++      }
++      corners[i][j] = value * scale[j] + offset[j];
++      if (!std::isfinite(corners[i][j]) || std::abs(corners[i][j]) > 32768.0f) {
++        valid = false;
++      }
++    }
++  }
++  shader_interpreter_.SetExportSink(nullptr);
++  if (!valid || corners[0][2] != corners[1][2] || corners[0][2] != corners[2][2]) {
++    return false;
++  }
++
++  float extent[2][2];
++  for (uint32_t j = 0; j < 2; ++j) {
++    extent[j][0] = std::min(corners[0][j], std::min(corners[1][j], corners[2][j]));
++    extent[j][1] = std::max(corners[0][j], std::max(corners[1][j], corners[2][j]));
++    if (!(extent[j][0] < extent[j][1])) {
++      return false;
++    }
++  }
++  // Three different corners of the bounding box, or it's rotated.
++  uint32_t corners_found = 0;
++  for (uint32_t i = 0; i < 3; ++i) {
++    uint32_t corner = 0;
++    for (uint32_t j = 0; j < 2; ++j) {
++      if (corners[i][j] == extent[j][1]) {
++        corner |= uint32_t(1) << j;
++      } else if (corners[i][j] != extent[j][0]) {
++        return false;
++      }
++    }
++    corners_found |= uint32_t(1) << corner;
++  }
++  if (rex::bit_count(corners_found) != 3) {
++    return false;
++  }
++
++  float add[2] = {};
++  if (regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero) {
++    add[0] = add[1] = 0.5f;
++  }
++  if (pa_su_sc_mode_cntl.vtx_window_offset_enable) {
++    auto pa_sc_window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
++    add[0] += float(pa_sc_window_offset.window_x_offset);
++    add[1] += float(pa_sc_window_offset.window_y_offset);
++  }
++  rectangle_out.x0 = extent[0][0] + add[0];
++  rectangle_out.x1 = extent[0][1] + add[0];
++  rectangle_out.y0 = extent[1][0] + add[1];
++  rectangle_out.y1 = extent[1][1] + add[1];
++  rectangle_out.z = corners[0][2];
++  return true;
++}
++
+ uint32_t DrawExtentEstimator::EstimateMaxY(bool try_to_estimate_vertex_max_y,
+                                            const Shader& vertex_shader) {
+   SCOPE_profile_cpu_f("gpu");
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index b3dd9016..4b8aa71c 100644
+index b3dd9016..6aeadbd1 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -10,6 +10,7 @@
@@ -1094,10 +1932,27 @@ index b3dd9016..4b8aa71c 100644
  Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                                             const uint32_t* host_address, uint32_t dword_count) {
    return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
-@@ -4131,11 +4228,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -3841,6 +3938,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+ 
+   const VulkanPipelineCache::PipelineLayoutProvider* pipeline_layout_provider;
+   // Set up the render targets - this may perform dispatches and draws.
++  render_target_cache_->SetNextUpdateCoversAllPixels(
++      !pixel_shader || (!pixel_shader->kills_pixels() && !pixel_shader->writes_depth()));
+   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                     normalized_color_mask, *vertex_shader)) {
+     return draw_fail("render_target_update");
+@@ -4131,11 +4230,23 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
    SubmitBarriersAndEnterRenderTargetCacheRenderPass(
        render_target_cache_->last_update_render_pass(),
        render_target_cache_->last_update_framebuffer());
++  if (const uint32_t* rectangle = render_target_cache_->last_update_rectangle()) {
++    const int64_t scale_x = texture_cache_->draw_resolution_scale_x();
++    const int64_t scale_y = texture_cache_->draw_resolution_scale_y();
++    draw_area_[0] = std::max(draw_area_[0], rectangle[0] * scale_x);
++    draw_area_[1] = std::max(draw_area_[1], rectangle[1] * scale_y);
++    draw_area_[2] = std::min(draw_area_[2], rectangle[2] * scale_x);
++    draw_area_[3] = std::min(draw_area_[3], rectangle[3] * scale_y);
++  }
 +  if (draw_area_[0] < draw_area_[2] && draw_area_[1] < draw_area_[3]) {
 +    AddToRenderArea(draw_area_[0], draw_area_[1], draw_area_[2], draw_area_[3]);
 +  }
@@ -1110,7 +1965,7 @@ index b3dd9016..4b8aa71c 100644
      deferred_command_buffer_.CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
    } else {
      std::pair<VkBuffer, VkDeviceSize> index_buffer;
-@@ -4167,6 +4268,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4167,6 +4278,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
          primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
              ? VK_INDEX_TYPE_UINT16
              : VK_INDEX_TYPE_UINT32);
@@ -1118,7 +1973,7 @@ index b3dd9016..4b8aa71c 100644
      deferred_command_buffer_.CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count, 1,
                                                0, 0, 0);
    }
-@@ -5002,7 +5104,9 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+@@ -5002,7 +5114,9 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
    // Check how far into the submissions the GPU currently is, in order because
    // submission themselves can be executed out of order, but Xenia serializes
    // that for simplicity.
@@ -1129,7 +1984,7 @@ index b3dd9016..4b8aa71c 100644
      VkResult fence_status =
          dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0);
      if (fence_status != VK_SUCCESS) {
-@@ -5053,6 +5157,8 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+@@ -5053,6 +5167,8 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
      command_buffers_submitted_.pop_front();
    }
  
@@ -1138,7 +1993,7 @@ index b3dd9016..4b8aa71c 100644
    shared_memory_->CompletedSubmissionUpdated();
  
    primitive_processor_->CompletedSubmissionUpdated();
-@@ -5146,6 +5252,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -5146,6 +5262,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
      }
    }
  
@@ -1148,7 +2003,7 @@ index b3dd9016..4b8aa71c 100644
    if (!submission_open_) {
      submission_open_ = true;
  
-@@ -5153,6 +5262,10 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -5153,6 +5272,10 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
      // the end of the submission (when async pipeline object creation requests
      // are fulfilled).
      deferred_command_buffer_.Reset();
@@ -1159,7 +2014,7 @@ index b3dd9016..4b8aa71c 100644
  
      // Reset cached state of the command buffer.
      dynamic_viewport_update_needed_ = true;
-@@ -5386,6 +5499,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -5386,6 +5509,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
      }
  
      SubmitBarriers(true);
@@ -1167,7 +2022,7 @@ index b3dd9016..4b8aa71c 100644
  
      assert_false(command_buffers_writable_.empty());
      CommandBuffer command_buffer = command_buffers_writable_.back();
-@@ -5402,6 +5516,24 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -5402,6 +5526,24 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
        REXGPU_ERROR("Failed to begin a Vulkan command buffer");
        return false;
      }
@@ -1192,7 +2047,7 @@ index b3dd9016..4b8aa71c 100644
      deferred_command_buffer_.Execute(command_buffer.buffer);
      if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
        REXGPU_ERROR("Failed to end a Vulkan command buffer");
-@@ -5720,6 +5852,20 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
+@@ -5720,6 +5862,20 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
    scissor_rect.extent.height = scissor.extent[1];
    SetScissor(scissor_rect);
  
@@ -1214,7 +2069,7 @@ index b3dd9016..4b8aa71c 100644
      // Depth bias.
      float depth_bias_constant_factor, depth_bias_slope_factor;
 diff --git a/src/graphics/vulkan/deferred_command_buffer.cpp b/src/graphics/vulkan/deferred_command_buffer.cpp
-index b49e033b..dc2f09d7 100644
+index b49e033b..fbc77e6a 100644
 --- a/src/graphics/vulkan/deferred_command_buffer.cpp
 +++ b/src/graphics/vulkan/deferred_command_buffer.cpp
 @@ -30,6 +30,7 @@ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& comma
@@ -1225,7 +2080,20 @@ index b49e033b..dc2f09d7 100644
  }
  
  void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
-@@ -186,6 +187,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+@@ -138,6 +139,12 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+                 rex::align(sizeof(ArgsVkClearColorImage), alignof(VkImageSubresourceRange))));
+       } break;
+ 
++      case Command::kVkClearDepthStencilImage: {
++        auto& args = *reinterpret_cast<const ArgsVkClearDepthStencilImage*>(stream);
++        dfn.vkCmdClearDepthStencilImage(command_buffer, args.image, args.image_layout,
++                                        &args.depth_stencil, 1, &args.range);
++      } break;
++
+       case Command::kVkCopyBuffer: {
+         auto& args = *reinterpret_cast<const ArgsVkCopyBuffer*>(stream);
+         dfn.vkCmdCopyBuffer(command_buffer, args.src_buffer, args.dst_buffer, args.region_count,
+@@ -186,6 +193,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
          dfn.vkCmdEndQuery(command_buffer, args.query_pool, args.query);
        } break;
  
@@ -1237,7 +2105,7 @@ index b49e033b..dc2f09d7 100644
        case Command::kVkEndRenderPass:
          dfn.vkCmdEndRenderPass(command_buffer);
          break;
-@@ -393,6 +399,8 @@ void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering
+@@ -393,6 +405,8 @@ void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering
    auto& args = *reinterpret_cast<ArgsVkBeginRendering*>(args_ptr);
    args.flags = rendering_info->flags;
    args.render_area = rendering_info->renderArea;
@@ -1802,7 +2670,7 @@ index 91ac08f6..5282cbc6 100644
        }
      }
 diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
-index 0298f062..4ac957c1 100644
+index 0298f062..55645219 100644
 --- a/src/graphics/vulkan/render_target_cache.cpp
 +++ b/src/graphics/vulkan/render_target_cache.cpp
 @@ -21,6 +21,8 @@
@@ -1814,7 +2682,30 @@ index 0298f062..4ac957c1 100644
  #include <rex/assert.h>
  #include <rex/cvar.h>
  #include <rex/graphics/flags.h>
-@@ -1283,6 +1285,13 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+@@ -37,6 +39,12 @@
+ #include <rex/math.h>
+ #include <rex/ui/vulkan/util.h>
+ 
++REXCVAR_DEFINE_BOOL(vulkan_fast_clears, true, "GPU/Vulkan",
++                    "Recognize clears that the game does by drawing: don't copy what they "
++                    "overwrite, and clear the depth buffer the way that keeps the host's "
++                    "hierarchical depth working")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++
+ REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
+                       "Vulkan render target implementation path")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+@@ -238,6 +246,9 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
+     }
+   }
+ 
++  fast_clears_enabled_ =
++      path_ == Path::kHostRenderTargets && REXCVAR_GET(vulkan_fast_clears);
++
+   // Format support.
+   constexpr VkFormatFeatureFlags kUsedDepthFormatFeatures =
+       VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+@@ -1283,6 +1294,13 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                  sizeof(copy_shader_constants), &copy_shader_constants);
            }
            command_processor_.SubmitBarriers(true);
@@ -1828,7 +2719,56 @@ index 0298f062..4ac957c1 100644
            command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
  
            // Invalidate textures and mark the range as scaled if needed.
-@@ -4649,6 +4658,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+@@ -1397,8 +1415,37 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
+       RenderTarget* const* depth_and_color_render_targets =
+           last_update_accumulated_render_targets();
+ 
++      uint32_t depth_image_clear_value;
++      if (depth_and_color_render_targets[0] &&
++          last_update_depth_image_clear(depth_image_clear_value)) {
++        auto& depth_rt = *static_cast<VulkanRenderTarget*>(depth_and_color_render_targets[0]);
++        VkImageSubresourceRange depth_range = ui::vulkan::util::InitializeSubresourceRange(
++            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
++        command_processor_.PushImageMemoryBarrier(
++            depth_rt.image(), depth_range, depth_rt.current_stage_mask(),
++            VK_PIPELINE_STAGE_TRANSFER_BIT, depth_rt.current_access_mask(),
++            VK_ACCESS_TRANSFER_WRITE_BIT, depth_rt.current_layout(),
++            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++        depth_rt.SetUsage(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++        command_processor_.SubmitBarriers(true);
++        if (command_processor_.gpu_frame_log().recording()) {
++          command_processor_.gpu_frame_log().Mark(command_processor_.deferred_command_buffer(),
++                                                  GpuFrameLog::Work::kTransfer,
++                                                  "clear of the whole depth image");
++        }
++        VkClearDepthStencilValue depth_stencil_value;
++        // Only 0 and 1 are tracked for draws, but resolves can clear to anything.
++        depth_stencil_value.depth = xenos::UNorm24To32(depth_image_clear_value >> 8);
++        depth_stencil_value.stencil = depth_image_clear_value & 0xFF;
++        command_processor_.deferred_command_buffer().CmdVkClearDepthStencilImage(
++            depth_rt.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, depth_stencil_value,
++            depth_range);
++      }
++
+       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+-                                       depth_and_color_render_targets, last_update_transfers());
++                                       depth_and_color_render_targets, last_update_transfers(),
++                                       nullptr, last_update_clear_rectangle());
+ 
+       if (depth_and_color_render_targets[0]) {
+         render_pass_key.depth_and_color_used |= 1 << 0;
+@@ -1890,7 +1937,8 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
+   if (key.is_depth) {
+     image_create_info.format = GetDepthVulkanFormat(key.GetDepthFormat());
+     transfer_format = image_create_info.format;
+-    image_create_info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
++    image_create_info.usage |=
++        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   } else {
+     xenos::ColorRenderTargetFormat color_format = key.GetColorFormat();
+     image_create_info.format = GetColorVulkanFormat(color_format);
+@@ -4649,6 +4697,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
              uint32_t(offsetof(HostDepthStoreConstants, rectangle)),
              sizeof(host_depth_store_rectangle_constant), &host_depth_store_rectangle_constant);
          command_processor_.SubmitBarriers(true);
@@ -1839,7 +2779,7 @@ index 0298f062..4ac957c1 100644
          command_buffer.CmdVkDispatch(group_count_x, group_count_y, 1);
          MarkEdramBufferModified();
        }
-@@ -4964,6 +4977,20 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+@@ -4964,6 +5016,20 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
  
        // Perform the transfers for the render target.
  
@@ -1860,7 +2800,7 @@ index 0298f062..4ac957c1 100644
        command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
            transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth);
  
-@@ -4993,6 +5020,12 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+@@ -4993,6 +5059,12 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
                  stencil_clear_rectangle.width_pixels * draw_resolution_scale_x();
              stencil_clear_rect_write_ptr->rect.extent.height =
                  stencil_clear_rectangle.height_pixels * draw_resolution_scale_y();
@@ -1873,7 +2813,7 @@ index 0298f062..4ac957c1 100644
              stencil_clear_rect_write_ptr->baseArrayLayer = 0;
              stencil_clear_rect_write_ptr->layerCount = 1;
              ++stencil_clear_rect_write_ptr;
-@@ -5080,6 +5113,13 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+@@ -5080,6 +5152,13 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
            assert_not_zero(transfer_invocation_rectangle_count);
            for (uint32_t j = 0; j < transfer_invocation_rectangle_count; ++j) {
              const Transfer::Rectangle& transfer_rectangle = transfer_invocation_rectangles[j];
@@ -1887,7 +2827,7 @@ index 0298f062..4ac957c1 100644
              float transfer_rectangle_x0 = -1.0f + transfer_rectangle.x_pixels * pixels_to_ndc_x;
              float transfer_rectangle_y0 = -1.0f + transfer_rectangle.y_pixels * pixels_to_ndc_y;
              float transfer_rectangle_x1 =
-@@ -5402,6 +5442,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+@@ -5402,6 +5481,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
            } break;
          }
        }
@@ -1898,7 +2838,7 @@ index 0298f062..4ac957c1 100644
        command_buffer.CmdVkClearAttachments(1, &resolve_clear_attachment, 1, &resolve_clear_rect);
      }
    }
-@@ -6136,6 +6180,13 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
+@@ -6136,6 +6219,13 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
                                            sizeof(last_offsets), &last_offsets);
        }
        command_processor_.SubmitBarriers(true);
@@ -2152,16 +3092,17 @@ index 53b8c0b4..a07e12df 100644
      }
      toast = queue_.front();
 diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
-index 383b1ba8..364acfad 100644
+index 383b1ba8..02890f61 100644
 --- a/src/ui/presenter.cpp
 +++ b/src/ui/presenter.cpp
-@@ -12,12 +12,16 @@
+@@ -12,15 +12,24 @@
  #include <algorithm>
  #include <atomic>
  #include <cctype>
 +#include <chrono>
 +#include <cmath>
 +#include <cstdio>
++#include <iterator>
  #include <utility>
  
  #include <rex/assert.h>
@@ -2172,13 +3113,25 @@ index 383b1ba8..364acfad 100644
  #include <rex/ui/presenter.h>
  #include <rex/ui/window.h>
  
-@@ -85,6 +89,24 @@ REXCVAR_DEFINE_BOOL(present_allow_overscan_cutoff, false, "UI/Presenter",
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#endif
++
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+ #include <ffx_api/ffx_api.h>
+ #include <ffx_api/ffx_upscale.h>
+@@ -85,6 +94,29 @@ REXCVAR_DEFINE_BOOL(present_allow_overscan_cutoff, false, "UI/Presenter",
                      "Allow overscan cutoff based on safe area settings")
      .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
  
 +REXCVAR_DEFINE_BOOL(present_pace_to_guest_vblank, true, "UI/Presenter",
 +                    "Present each guest frame at the next guest vblank, as the console does, "
 +                    "instead of as soon as it is submitted")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(present_steady_half_rate, true, "UI/Presenter",
++                    "When the game runs at half the refresh rate or below, show each frame at a "
++                    "time decided in advance, one vblank later than it could be at best, so that "
++                    "all are on the screen equally long whenever the GPU finishes them")
 +    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 +REXCVAR_DEFINE_BOOL(present_pacing_stats, false, "UI/Presenter",
 +                    "Log paced presentation intervals, repeated vblanks and replaced frames "
@@ -2197,7 +3150,7 @@ index 383b1ba8..364acfad 100644
  namespace {
  using GuestOutputPaintConfig = rex::ui::Presenter::GuestOutputPaintConfig;
  
-@@ -286,6 +308,7 @@ Presenter::~Presenter() {
+@@ -286,6 +318,7 @@ Presenter::~Presenter() {
    // No intrusive lifetime management must be performed from UI drawers - defer
    // it if needed.
    assert_false(is_executing_ui_drawers_);
@@ -2205,7 +3158,7 @@ index 383b1ba8..364acfad 100644
  
  #if REX_PLATFORM_WIN32
    if (dxgi_ui_tick_thread_.joinable()) {
-@@ -446,9 +469,16 @@ void Presenter::PaintFromUIThread(bool force_paint) {
+@@ -446,9 +479,16 @@ void Presenter::PaintFromUIThread(bool force_paint) {
    // Reset ui_thread_paint_requested_ unconditionally also, regardless of
    // whether the UI needs to be drawn - the flag may be set to try reconnecting,
    // for example.
@@ -2223,7 +3176,7 @@ index 383b1ba8..364acfad 100644
    PaintResult paint_result = PaintResult::kNotPresented;
    bool request_repaint_at_tick = false;
    bool request_repaint_immediately = false;
-@@ -617,6 +647,187 @@ bool Presenter::RefreshGuestOutput(
+@@ -617,6 +657,225 @@ bool Presenter::RefreshGuestOutput(
      guest_output_mailbox_writable_ = (3 - last_acquired - guest_output_mailbox_writable_) % 3;
    }
  
@@ -2294,6 +3247,9 @@ index 383b1ba8..364acfad 100644
 +  Clock::time_point last_target{};
 +  Clock::time_point last_present{}, window_start = Clock::now();
 +  uint32_t presents = 0, repeated_vblanks = 0, repeated_since_present = 0;
++  int half_rate_score = 0;
++  Clock::time_point last_shown_at{}, counts_start = Clock::now();
++  uint32_t interval_counts[5] = {};
 +  std::FILE* log = nullptr;
 +  if (!REXCVAR_GET(present_pacing_log).empty()) {
 +    log = std::fopen(REXCVAR_GET(present_pacing_log).c_str(), "w");
@@ -2358,7 +3314,42 @@ index 383b1ba8..364acfad 100644
 +      ++repeated_since_present;
 +      continue;
 +    }
++    // Two vblanks a frame at 30 FPS: the GPU finishes most of them around the end of the
++    // second, some just in time and some just too late, for uneven 1, 3, 2... if they are
++    // shown as they come.
++    const uint32_t vblanks = repeated_since_present + 1;
++    half_rate_score = vblanks >= 2 ? std::min(half_rate_score + 1, 30) : half_rate_score - 5;
++    half_rate_score = std::max(half_rate_score, 0);
++    int64_t desired_ns = 0;
++    if (REXCVAR_GET(present_steady_half_rate) && half_rate_score >= 12) {
++      const Clock::time_point this_vblank = target - offset;
++      Clock::time_point show_at = last_shown_at + period * 2;
++      if (show_at < this_vblank + period * 3 / 2 || show_at > this_vblank + period * 7 / 2) {
++        show_at = this_vblank + period * 2;
++      }
++      last_shown_at = show_at;
++      // Half a period early: the display takes the first refresh after this.
++      desired_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                       (show_at - period / 2).time_since_epoch())
++                       .count();
++    }
++    desired_present_time_ns_.store(desired_ns, std::memory_order_relaxed);
 +    PresentLatestGuestOutput();
++    desired_present_time_ns_.store(0, std::memory_order_relaxed);
++    interval_counts[std::min<uint32_t>(vblanks, 5) - 1]++;
++    if (Clock::now() - counts_start >= std::chrono::seconds(10)) {
++#if REX_PLATFORM_ANDROID
++      __android_log_print(ANDROID_LOG_INFO, "pacing",
++                          "10 s: frames after 1, 2, 3, 4, 5+ refreshes: %u %u %u %u %u; %s, "
++                          "refresh %.3f ms",
++                          interval_counts[0], interval_counts[1], interval_counts[2],
++                          interval_counts[3], interval_counts[4],
++                          desired_ns ? "steady 30" : "as they come",
++                          std::chrono::duration<double, std::milli>(period).count());
++#endif
++      std::fill(std::begin(interval_counts), std::end(interval_counts), 0u);
++      counts_start = Clock::now();
++    }
 +    if (log) {
 +      Clock::time_point presented = Clock::now();
 +      auto us = [](Clock::duration d) {
@@ -2411,7 +3402,7 @@ index 383b1ba8..364acfad 100644
    // Trigger the presentation on the host.
    PaintResult paint_result = PaintResult::kNotPresented;
    {
-@@ -649,8 +860,6 @@ bool Presenter::RefreshGuestOutput(
+@@ -649,8 +908,6 @@ bool Presenter::RefreshGuestOutput(
        host_gpu_loss_callback_(false, false);
      }
    }
@@ -2420,7 +3411,7 @@ index 383b1ba8..364acfad 100644
  }
  
  void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConfig& new_config) {
-@@ -1317,9 +1526,10 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
+@@ -1317,9 +1574,10 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
    if (!REXCVAR_GET(host_present_from_non_ui_thread)) {
      return PaintMode::kUIThreadOnRequest;
    }
@@ -2433,7 +3424,7 @@ index 383b1ba8..364acfad 100644
      return PaintMode::kUIThreadOnRequest;
    }
    if (!ui_drawers_.empty()) {
-@@ -1502,6 +1712,9 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
+@@ -1502,6 +1760,9 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
    assert_false(execute_ui_drawers && !is_in_ui_thread_paint_);
    assert_true(surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable);
    PaintResult result = PaintAndPresentImpl(execute_ui_drawers);
@@ -2467,3 +3458,39 @@ index b94fe9e4..e7991433 100644
              }
            });
      }
+diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
+index 8197bb46..12ce6924 100644
+--- a/src/ui/vulkan/vulkan_device.cpp
++++ b/src/ui/vulkan/vulkan_device.cpp
+@@ -201,6 +201,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   if (with_swapchain) {
+     // #2.
+     XE_UI_VULKAN_STRUCT_EXTENSION(KHR_swapchain)
++    // #93.
++    XE_UI_VULKAN_STRUCT_EXTENSION(GOOGLE_display_timing)
+   }
+ 
+   bool ext_1_2_KHR_sampler_mirror_clamp_to_edge = false;
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index 23645eff..dbac544e 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -2236,6 +2236,18 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+   present_info.pSwapchains = &paint_context_.swapchain;
+   present_info.pImageIndices = &swapchain_image_index;
+   present_info.pResults = nullptr;
++  VkPresentTimeGOOGLE present_time;
++  VkPresentTimesInfoGOOGLE present_times;
++  const int64_t desired_present_time_ns = this->desired_present_time_ns();
++  if (desired_present_time_ns > 0 && vulkan_device_->extensions().ext_GOOGLE_display_timing) {
++    present_time.presentID = 0;
++    present_time.desiredPresentTime = uint64_t(desired_present_time_ns);
++    present_times.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
++    present_times.pNext = nullptr;
++    present_times.swapchainCount = 1;
++    present_times.pTimes = &present_time;
++    present_info.pNext = &present_times;
++  }
+   VkResult present_result;
+   {
+     const VulkanDevice::Queue::Acquisition queue_acquisition =

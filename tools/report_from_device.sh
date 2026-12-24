@@ -48,6 +48,7 @@ main() {
   sh_ "logcat -b crash -d -v brief -t 400" | grep -A40 "rexauto.port.bigs2" | grep -E "bigs2|signal|Abort|#[0-9]+ pc" | cut -c1-170 | tail -25
   echo "== low memory or graphics errors"
   sh_ "logcat -d -v time -t 6000" | grep -iE "lowmemorykiller.*bigs2|kgsl|adreno.*(fault|error|hang)|device.?lost|gpu.*(fault|hang)" | grep -v "avc:" | cut -c1-200 | tail -12
+  echo "== frame timing"; sh_ "logcat -d -v time -s pacing:I" | grep -v "^-" | cut -c7-160 | tail -8
   echo "== vibrator"; sh_ "dumpsys vibrator_manager" | grep -iE "capabilit|resonant|mVibratorInfo|VibratorInfo\{" | cut -c1-240 | head -8
   echo "== rumble (heavy motor, light motor)"
   sh_ "logcat -d -v time -s rumble:I" | grep -v "^-" | cut -c7-80 | tail -30
