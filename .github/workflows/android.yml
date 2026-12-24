@@ -1,4 +1,3 @@
-
 # One-click Android APK: Actions -> "Recompile for Android" -> Run workflow,
 # paste a link to the game (default.xex / ISO / GoD / STFS / zip), press the
 # button. Two jobs:
@@ -14,9 +13,6 @@
 #                        "<Game> - Android Edition", takes the ISO, extracts it
 #                        into app storage, gates on Title ID, and exposes the
 #                        graphics settings. Output: <name>-android.apk artifact.
-#
-# The APK embeds code recompiled from the game you supplied; artifacts on a
-# public repo are publicly downloadable. Keep this on a private fork.
 
 name: Recompile for Android
 
@@ -144,6 +140,14 @@ jobs:
           $body = ($tb2 -split '(?m)^\[functions\]', 2)[1]
           ($header + "`n[functions]`n" + $body) | Set-Content $manifest.FullName -Encoding utf8
 
+          # Inject custom Recomp Settings, 60 FPS, and Day Lighting hooks
+          if (Test-Path "$env:TEMP\tb2\assets") { Copy-Item -Recurse -Force "$env:TEMP\tb2\assets" "$work\port\assets" }
+          Get-ChildItem "$env:TEMP\tb2\src" -Exclude "main.cpp","*online*","*net*" | Copy-Item -Destination "$work\port\src" -Force
+          $cmake = "$work\port\CMakeLists.txt"
+          if (Test-Path $cmake) {
+            Add-Content -Path $cmake -Value "`nfile(GLOB TB2_EXTRA_SOURCES `"`${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp`")`nlist(REMOVE_ITEM TB2_EXTRA_SOURCES `"`${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp`")`ntarget_sources(`${PROJECT_NAME} PRIVATE `${TB2_EXTRA_SOURCES})`n"
+          }
+
           $args = @("${{ steps.fetch.outputs.container }}", "--name", "${{ inputs.name }}",
                     "--no-jumptables", "--heal-iters", "${{ inputs.heal_iters }}", "--publish-gabarito")
           if ("${{ inputs.runheal }}" -ne "true") { $args += @("--until", "build") }
@@ -168,12 +172,11 @@ jobs:
           if (-not (Test-Path "$port\generated\default\sources.cmake")) { Write-Host "::error::no generated code -- codegen failed, see logs"; exit 1 }
           $out = "${{ runner.temp }}\port-src"
           New-Item -ItemType Directory -Force $out | Out-Null
-          # generated/ + src/ + *.toml -- NOT the build tree
           Copy-Item -Recurse "$port\generated" "$out\generated"
           Copy-Item -Recurse "$port\src" "$out\src"
+          if (Test-Path "$port\assets") { Copy-Item -Recurse "$port\assets" "$out\assets" }
           Get-ChildItem $port -File -Filter *.toml | Copy-Item -Destination $out
           Get-ChildItem $port -File -Filter *.cmake -ErrorAction SilentlyContinue | Copy-Item -Destination $out
-          # sources.cmake is ${CMAKE_CURRENT_LIST_DIR}-relative -> relocatable as-is
           Compress-Archive -Path "$out\*" -DestinationPath "${{ runner.temp }}\port-src.zip" -Force
           Copy-Item "${{ runner.temp }}\meta\cover.png" "${{ runner.temp }}\cover.png" -ErrorAction SilentlyContinue
 
@@ -217,7 +220,6 @@ jobs:
           mkdir -p autoports/${{ inputs.name }}/port
           unzip -q "${{ runner.temp }}/in/port-src.zip" -d autoports/${{ inputs.name }}/port
           ls autoports/${{ inputs.name }}/port
-          # (no `ls | head` here: with pipefail a SIGPIPE'd ls fails the step)
           find autoports/${{ inputs.name }}/port/generated/default -maxdepth 1 | sed -n '1,12p'
           test -f autoports/${{ inputs.name }}/port/src/main.cpp
           sed -n '1,8p' autoports/${{ inputs.name }}/port/generated/default/sources.cmake
@@ -252,6 +254,9 @@ jobs:
           set -euo pipefail
           mkdir -p android/app/src/main/assets
           cp tools/xbox360_titles.json android/app/src/main/assets/
+          if [ -d "autoports/${{ inputs.name }}/port/assets" ]; then
+            cp -r autoports/${{ inputs.name }}/port/assets/* android/app/src/main/assets/
+          fi
           if [ -f "${{ runner.temp }}/in/cover.png" ]; then
             cp "${{ runner.temp }}/in/cover.png" android/app/src/main/assets/cover.png
             python3 -m pip install -q pillow
@@ -312,8 +317,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # complete Android project: launcher app + recompiled port sources, ready
-      # to open in Android Studio (SDK + build outputs excluded)
       - name: Collect project sources
         if: always()
         run: |
