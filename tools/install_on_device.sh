@@ -46,13 +46,17 @@ main() {
   echo "found: $("$A" shell getprop ro.product.model </dev/null | tr -d '\r'), Android $("$A" shell getprop ro.build.version.release </dev/null | tr -d '\r')"
   echo "already installed: $("$A" shell pm list packages </dev/null | tr -d '\r' | grep rexauto || echo none)"
 
+  echo "version on it: $(version)"
+
   say "Looking for the APK"
   shopt -s nullglob
-  ZIPS=(~/Downloads/bigs2-android-apk*.zip)
-  [ ${#ZIPS[@]} -gt 0 ] && unzip -qo "$(ls -t "${ZIPS[@]}" | head -1)" -d "$OUT/apk"
-  APKS=("$OUT"/apk/*.apk ~/Downloads/bigs2-android*.apk ~/Downloads/bigs2-android-apk*/*.apk)
+  # Newest download wins, whether the browser kept the zip or unpacked it.
+  APKS=(~/Downloads/bigs2-android-apk*.zip ~/Downloads/bigs2-android*.apk ~/Downloads/bigs2-android-apk*/*.apk)
   if [ ${#APKS[@]} -gt 0 ]; then
-    F=${APKS[0]}
+    F=$(ls -t "${APKS[@]}" | head -1)
+    case $F in
+      *.zip) echo "$F"; unzip -qo "$F" -d "$OUT/apk"; F=$(ls "$OUT"/apk/*.apk | head -1) ;;
+    esac
     echo "$F ($(($(wc -c < "$F") / 1048576)) MB)"
     say "Installing - look at the device in case it asks"
     "$A" install -r "$F" </dev/null
@@ -67,7 +71,10 @@ main() {
     say "Installing - look at the device in case it asks"
     "$A" shell "cp '$P' /data/local/tmp/b2.apk && pm install -r /data/local/tmp/b2.apk; rm -f /data/local/tmp/b2.apk" </dev/null
   fi
+  say "Version on the device now: $(version)"
 }
+
+version() { "$A" shell dumpsys package com.rexauto.port.bigs2 </dev/null | tr -d '\r' | sed -n 's/^ *versionName=//p' | head -1; }
 
 main 2>&1 | tee "$OUT/log.txt"
 command -v pbcopy >/dev/null && pbcopy < "$OUT/log.txt"
