@@ -25,6 +25,10 @@
 #include <string_view>
 #include <thread>
 
+#if defined(__ANDROID__)
+#include <rex/audio/downmix.h>
+#endif
+
 namespace {
 
 // ---------------------------------------------------------------- options
@@ -42,6 +46,25 @@ struct Options {
   // Early-afternoon colours in day games. Read when a park is loaded.
   std::atomic<bool> daylight{EnvOn("TB2_DAYLIGHT", false)};
 };
+
+int EnvInt(const char* name, int fallback) {
+  const char* v = std::getenv(name);
+  return v && *v ? std::atoi(v) : fallback;
+}
+
+// The commentary is in the 5.1 mix's centre channel. The SDK folds that to stereo at
+// 0.707 and scales the sum by 0.586, so nothing can clip: 0.41 of the original level.
+// In percent of the original level; the output stage clamps.
+std::atomic<int> g_voice{0}, g_volume{0};
+void ApplyMix() {
+#if defined(__ANDROID__)
+  const float volume = g_volume.load() / 100.0f, voice = g_voice.load() / 100.0f;
+  rex::audio::StereoFold fold;
+  fold.center *= voice;
+  rex::audio::SetStereoFold(fold);
+  rex::audio::SetOutputGain(volume);
+#endif
+}
 
 // Function-local: libmain.so is loaded (and its globals built) before
 // android_main has read settings.txt into the environment. The first hook that
@@ -68,6 +91,8 @@ extern "C" void tb2_set_option(int id, int value) {
     case 0: Opt().fps60.store(value != 0); break;
     case 1: Opt().msaa.store(value != 0); break;
     case 2: Opt().daylight.store(value != 0); break;
+    case 3: g_voice.store(value); ApplyMix(); break;
+    case 4: g_volume.store(value); ApplyMix(); break;
     default: break;
   }
 }
@@ -78,6 +103,13 @@ extern "C" uint32_t tb2_frame_count() { return g_swaps.load(std::memory_order_re
 // sub_823BA340: the game's D3D Present. One call per frame.
 REX_EXTERN(__imp__sub_823BA340);
 REX_EXTERN(sub_823BA340) {
+  static const bool mixed = [] {  // first frame: settings.txt is in the environment by now
+    if (g_voice.load() == 0) g_voice.store(EnvInt("TB2_VOICE", 180));
+    if (g_volume.load() == 0) g_volume.store(EnvInt("TB2_VOLUME", 130));
+    ApplyMix();
+    return true;
+  }();
+  (void)mixed;
   g_swaps.fetch_add(1, std::memory_order_relaxed);
   __imp__sub_823BA340(ctx, base);
 }

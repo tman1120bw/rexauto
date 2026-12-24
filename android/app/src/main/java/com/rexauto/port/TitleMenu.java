@@ -35,6 +35,8 @@ final class TitleMenu extends Dialog {
     // Ids of tb2_set_option() in tb2_hooks.cpp.
     private static final int OPT_FPS60 = 0;
     private static final int OPT_DAYLIGHT = 2;
+    private static final int OPT_VOICE = 3;
+    private static final int OPT_VOLUME = 4;
 
     private static final String NOW = "Applies now.";
     private static final String NEXT_MATCH = "Applies from the next match.";
@@ -80,6 +82,18 @@ final class TitleMenu extends Dialog {
         rows.add(r);
     }
 
+    /** A row of percentages; a value that is not among them shows as the nearest. */
+    private void level(String label, String help, int[] steps, Get get, Set set) {
+        String[] names = new String[steps.length];
+        for (int i = 0; i < steps.length; i++) names[i] = steps[i] + "%";
+        choice(label, help, names, () -> {
+            int best = 0;
+            for (int i = 1; i < steps.length; i++)
+                if (Math.abs(steps[i] - get.index()) < Math.abs(steps[best] - get.index())) best = i;
+            return best;
+        }, i -> set.index(steps[i]));
+    }
+
     private void action(String label, String help, Runnable run) {
         Row r = new Row();
         r.label = label; r.help = help; r.action = run;
@@ -109,21 +123,30 @@ final class TitleMenu extends Dialog {
                     "The console's anti-aliasing. Off is much faster; keep it off for 60 FPS. " + NEXT_START,
                     onOff, () -> gs.msaa() ? 1 : 0, i -> gs.setMsaa(i == 1));
         }
+        if (isBigs2()) {
+            level("Announcer volume", "The commentary, against the crowd and the game. " + NOW,
+                    new int[]{70, 100, 140, 180, 240, 320}, gs::voiceVolume,
+                    v -> { gs.setVoiceVolume(v); nativeSet(OPT_VOICE, v); });
+            level("Overall volume", "Everything. The top steps can distort in loud moments. " + NOW,
+                    new int[]{50, 75, 100, 130, 160, 200}, gs::volume,
+                    v -> { gs.setVolume(v); nativeSet(OPT_VOLUME, v); });
+        }
         choice("Show FPS counter", "Small frame-rate readout in the top left corner. " + NOW,
                 onOff, () -> gs.showFps() ? 1 : 0, i -> gs.setShowFps(i == 1));
-        choice("Render scale", "Internal resolution. Higher is sharper and slower; use 1x for 60 FPS. "
-                        + NEXT_START,
-                new String[]{"1x (720p)", "2x (1440p)", "3x (2160p)"},
-                () -> gs.resolutionScale() - 1, i -> gs.setResolutionScale(i + 1));
+        choice("Resolution", "The game draws at 720p. FSR sharpens that up to the screen; 1440p really draws "
+                        + "more and is much heavier. " + NEXT_START,
+                new String[]{"720p (fastest)", "1080p (FSR)", "1440p (heavy)", "2160p (very heavy)"},
+                () -> gs.resolutionScale() > 1 ? gs.resolutionScale()
+                        : gs.presentEffect().equals("bilinear") ? 0 : 1,
+                i -> {
+                    gs.setResolutionScale(Math.max(1, i));
+                    gs.setPresentEffect(i == 1 ? "fsr" : "bilinear");
+                });
         final int[] af = {-2, 0, 2, 3, 4, 5};
         choice("Texture filtering", "Sharpens the field and stands at a distance. " + NEXT_START,
                 new String[]{"From preset", "Off", "2x", "4x", "8x", "16x"},
                 () -> { for (int i = 0; i < af.length; i++) if (af[i] == gs.anisotropy()) return i; return 0; },
                 i -> gs.setAnisotropy(af[i]));
-        final String[] fx = {"bilinear", "cas", "fsr"};
-        choice("Output filter", "How the picture is scaled to the screen. " + NEXT_START,
-                new String[]{"Bilinear (fastest)", "CAS (sharpen)", "FSR (upscale)"},
-                () -> indexOf(fx, gs.presentEffect()), i -> gs.setPresentEffect(fx[i]));
         final String[] presets = {"performance", "balanced", "accuracy"};
         choice("Performance preset", "Balanced or Accuracy can fix graphics glitches, at a cost in speed. "
                         + NEXT_START,

@@ -1,0 +1,744 @@
+diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
+index da8e4324..5a9d6ac2 100644
+--- a/include/rex/graphics/command_processor.h
++++ b/include/rex/graphics/command_processor.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <condition_variable>
+ #include <cstring>
+ #include <functional>
+ #include <memory>
+@@ -87,6 +88,16 @@ class CommandProcessor {
+   uint32_t counter() const { return counter_; }
+   void increment_counter() { counter_++; }
+ 
++  // Wakes a WAIT_REG_MEM that is sleeping between polls, e.g. after the vblank
++  // interrupt handler has released the flip mailbox.
++  void WakeWaits() {
++    {
++      std::lock_guard<std::mutex> lock(wait_wake_mutex_);
++      ++wait_wake_epoch_;
++    }
++    wait_wake_cv_.notify_all();
++  }
++
+   Shader* active_vertex_shader() const { return active_vertex_shader_; }
+   Shader* active_pixel_shader() const { return active_pixel_shader_; }
+ 
+@@ -236,6 +247,10 @@ class CommandProcessor {
+   RegisterFile* register_file_ = nullptr;
+ 
+   std::atomic<bool> worker_running_;
++
++  std::mutex wait_wake_mutex_;
++  std::condition_variable wait_wake_cv_;
++  uint64_t wait_wake_epoch_ = 0;  // guarded by wait_wake_mutex_
+   system::object_ref<system::XHostThread> worker_thread_;
+ 
+   std::queue<std::function<void()>> pending_fns_;
+@@ -276,6 +291,9 @@ class CommandProcessor {
+   // Set by backend command processors to their legacy memexport readback cvar
+   // name (for explicit-override compatibility).
+   const char* legacy_readback_memexport_cvar_name_ = nullptr;
++  // HasNonDefaultValue(legacy_readback_memexport_cvar_name_), refreshed every
++  // XE_SWAP: a by-name cvar lookup on every draw was ~5% of the CP thread.
++  mutable int8_t legacy_readback_memexport_overridden_ = -1;
+ 
+  private:
+   reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
+diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
+index 05bf413f..585f2b25 100644
+--- a/include/rex/graphics/shared_memory.h
++++ b/include/rex/graphics/shared_memory.h
+@@ -84,6 +84,10 @@ class SharedMemory {
+   // transitions such as watch installation.
+   bool IsRangeValid(uint32_t start, uint32_t length) const;
+ 
++  // True if every page of the range is already valid on the GPU. Reads the
++  // valid bits without global_critical_region_ (see the definition).
++  bool ArePagesValidUnlocked(uint32_t start, uint32_t length);
++
+   // Marks the range and, if not exact_range, potentially its surroundings
+   // (to up to the first GPU-written page, as an access violation exception
+   // count optimization) as modified by the CPU, also invalidating GPU-written
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index 4868f616..be6c12cb 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -267,6 +267,26 @@ static sem_t* RexCreateAnonymousSemaphore() {
+ }
+ #endif  // __APPLE__
+ 
++// WaitMultiple blocks on this instead of polling its handles: every
++// condition signal bumps the epoch (only while a multi-waiter exists), which
++// wakes multi-waiters to re-check their handles. Lock order: a condition's
++// mutex_ may be held while taking g_multi_wait_mutex, never the reverse.
++std::mutex g_multi_wait_mutex;
++std::condition_variable g_multi_wait_cv;
++uint64_t g_multi_wait_epoch = 0;  // guarded by g_multi_wait_mutex
++std::atomic<uint32_t> g_multi_waiters{0};
++
++void NotifyMultiWaiters() {
++  if (g_multi_waiters.load(std::memory_order_seq_cst) == 0) {
++    return;
++  }
++  {
++    std::lock_guard<std::mutex> lock(g_multi_wait_mutex);
++    ++g_multi_wait_epoch;
++  }
++  g_multi_wait_cv.notify_all();
++}
++
+ class PosixConditionBase {
+  public:
+   PosixConditionBase() {
+@@ -339,7 +359,17 @@ class PosixConditionBase {
+                         ? std::chrono::steady_clock::time_point::max()
+                         : start_time + timeout;
+ 
++    g_multi_waiters.fetch_add(1, std::memory_order_seq_cst);
++    struct WaiterGuard {
++      ~WaiterGuard() { g_multi_waiters.fetch_sub(1, std::memory_order_seq_cst); }
++    } waiter_guard;
++
+     while (true) {
++      uint64_t epoch;
++      {
++        std::lock_guard<std::mutex> lock(g_multi_wait_mutex);
++        epoch = g_multi_wait_epoch;
++      }
+       size_t first_signaled = std::numeric_limits<size_t>::max();
+       bool condition_met = false;
+       bool all_locked = true;
+@@ -415,12 +445,18 @@ class PosixConditionBase {
+         return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+       }
+ 
+-      if (timeout == std::chrono::milliseconds::max()) {
+-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+-      } else {
+-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
+-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
+-        std::this_thread::sleep_for(sleep_time);
++      // Block until any condition is signaled (or the timeout). This used to
++      // sleep min(remaining, 1 ms) with remaining truncated to whole
++      // milliseconds - 0 inside the 1 ms alertable slices - so every
++      // multi-object wait spun a core.
++      {
++        std::unique_lock<std::mutex> lock(g_multi_wait_mutex);
++        auto changed = [&] { return g_multi_wait_epoch != epoch; };
++        if (end_time == std::chrono::steady_clock::time_point::max()) {
++          g_multi_wait_cv.wait(lock, changed);
++        } else {
++          g_multi_wait_cv.wait_until(lock, end_time, changed);
++        }
+       }
+     }
+   }
+@@ -454,6 +490,7 @@ class PosixCondition<Event> : public PosixConditionBase {
+     auto lock = std::unique_lock<std::mutex>(mutex_);
+     signal_ = true;
+     cond_.notify_all();
++    NotifyMultiWaiters();
+     return true;
+   }
+ 
+@@ -491,6 +528,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
+     }
+     count_ += release_count;
+     cond_.notify_all();
++    NotifyMultiWaiters();
+     return true;
+   }
+ 
+@@ -499,6 +537,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
+   inline void post_execution() override {
+     count_--;
+     cond_.notify_all();
++    NotifyMultiWaiters();
+   }
+   uint32_t count_;
+   const uint32_t maximum_count_;
+@@ -523,6 +562,7 @@ class PosixCondition<Mutant> : public PosixConditionBase {
+       // Free to be acquired by another thread
+       if (count_ == 0) {
+         cond_.notify_all();
++        NotifyMultiWaiters();
+       }
+       return true;
+     }
+@@ -555,6 +595,7 @@ class PosixCondition<Timer> : public PosixConditionBase {
+     std::lock_guard<std::mutex> lock(mutex_);
+     signal_ = true;
+     cond_.notify_all();
++    NotifyMultiWaiters();
+     return true;
+   }
+ 
+@@ -741,7 +782,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
+         pthread_setname_np(std::string(name).c_str());
+       }
+ #else
+-      pthread_setname_np(thread_, std::string(name).c_str());
++      // Linux limits names to 15 characters and rejects longer ones outright.
++      pthread_setname_np(thread_, std::string(name).substr(0, 15).c_str());
+ #endif
+ #if REX_PLATFORM_ANDROID
+       SetAndroidPreApi26Name(name);
+@@ -983,6 +1025,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       exit_code_ = exit_code;
+       signaled_ = true;
+       cond_.notify_all();
++      NotifyMultiWaiters();
+     }
+     if (is_current_thread) {
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+@@ -1459,6 +1502,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+     thread->handle_.exit_code_ = 0;
+     thread->handle_.signaled_ = true;
+     thread->handle_.cond_.notify_all();
++    NotifyMultiWaiters();
+   }
+ 
+   current_thread_ = nullptr;
+@@ -1522,7 +1566,7 @@ void set_current_thread_name(const std::string_view name) {
+ #if defined(__APPLE__)
+   pthread_setname_np(std::string(name).c_str());
+ #else
+-  pthread_setname_np(pthread_self(), std::string(name).c_str());
++  pthread_setname_np(pthread_self(), std::string(name).substr(0, 15).c_str());
+ #endif
+ #if REX_PLATFORM_ANDROID
+   if (!android_pthread_getname_np_ && current_thread_) {
+diff --git a/src/core/timer_queue.cpp b/src/core/timer_queue.cpp
+index 9d46bf9d..c09e0e3b 100644
+--- a/src/core/timer_queue.cpp
++++ b/src/core/timer_queue.cpp
+@@ -15,7 +15,9 @@
+ #include <disruptorplus/multi_threaded_claim_strategy.hpp>
+ #include <disruptorplus/ring_buffer.hpp>
+ #include <disruptorplus/sequence_barrier.hpp>
+-#include <disruptorplus/spin_wait_strategy.hpp>
++#include <disruptorplus/sequence.hpp>
++#include <condition_variable>
++#include <mutex>
+ 
+ #include <rex/assert.h>
+ #include <rex/thread.h>
+@@ -24,6 +26,63 @@
+ 
+ namespace dp = disruptorplus;
+ 
++namespace {
++// Blocking wait strategy for the timer thread. disruptorplus'
++// spin_wait_strategy kept the thread busy (~10% of a core) between timers, and
++// its blocking_wait_strategy doesn't compile with a timeout (wait_until's
++// arguments are in the wrong order), so this is that strategy, fixed.
++class BlockingWaitStrategy {
++ public:
++  dp::sequence_t wait_until_published(dp::sequence_t sequence, size_t count,
++                                      const std::atomic<dp::sequence_t>* const sequences[]) {
++    dp::sequence_t result;
++    std::unique_lock<std::mutex> lock(mutex_);
++    cv_.wait(lock, [&] { return Published(sequence, count, sequences, result); });
++    return result;
++  }
++
++  template <typename Rep, typename Period>
++  dp::sequence_t wait_until_published(dp::sequence_t sequence, size_t count,
++                                      const std::atomic<dp::sequence_t>* const sequences[],
++                                      const std::chrono::duration<Rep, Period>& timeout) {
++    dp::sequence_t result;
++    std::unique_lock<std::mutex> lock(mutex_);
++    cv_.wait_for(lock, timeout, [&] { return Published(sequence, count, sequences, result); });
++    return result;
++  }
++
++  template <typename Clock, typename Duration>
++  dp::sequence_t wait_until_published(dp::sequence_t sequence, size_t count,
++                                      const std::atomic<dp::sequence_t>* const sequences[],
++                                      const std::chrono::time_point<Clock, Duration>& timeout) {
++    dp::sequence_t result;
++    std::unique_lock<std::mutex> lock(mutex_);
++    if (timeout == std::chrono::time_point<Clock, Duration>::max()) {
++      cv_.wait(lock, [&] { return Published(sequence, count, sequences, result); });
++    } else {
++      cv_.wait_until(lock, timeout, [&] { return Published(sequence, count, sequences, result); });
++    }
++    return result;
++  }
++
++  void signal_all_when_blocking() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    cv_.notify_all();
++  }
++
++ private:
++  static bool Published(dp::sequence_t sequence, size_t count,
++                        const std::atomic<dp::sequence_t>* const sequences[],
++                        dp::sequence_t& result) {
++    result = dp::minimum_sequence_after(sequence, count, sequences);
++    return dp::difference(result, sequence) >= 0;
++  }
++
++  std::mutex mutex_;
++  std::condition_variable cv_;
++};
++}  // namespace
++
+ namespace rex::thread {
+ 
+ using WaitItem = TimerQueueWaitItem;
+@@ -143,9 +202,9 @@ class TimerQueue {
+   // This ring buffer will be used to introduce timers queued by the public API
+   static constexpr size_t kWaitCount = 512;
+   dp::ring_buffer<std::shared_ptr<WaitItem>> buffer_;
+-  dp::spin_wait_strategy wait_strategy_;
+-  dp::multi_threaded_claim_strategy<dp::spin_wait_strategy> claim_strategy_;
+-  dp::sequence_barrier<dp::spin_wait_strategy> consumed_;
++  BlockingWaitStrategy wait_strategy_;
++  dp::multi_threaded_claim_strategy<BlockingWaitStrategy> claim_strategy_;
++  dp::sequence_barrier<BlockingWaitStrategy> consumed_;
+ 
+   // This is a _sorted_ (ascending due_) list of active timers managed by a
+   // dedicated thread
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index 18962bce..4890023b 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -182,8 +182,12 @@ ReadbackResolveMode CommandProcessor::GetReadbackResolveMode(
+ }
+ 
+ bool CommandProcessor::IsReadbackMemexportEnabled(bool legacy_backend_flag) const {
+-  if (legacy_readback_memexport_cvar_name_ &&
+-      rex::cvar::HasNonDefaultValue(legacy_readback_memexport_cvar_name_)) {
++  if (legacy_readback_memexport_overridden_ < 0) {
++    legacy_readback_memexport_overridden_ =
++        legacy_readback_memexport_cvar_name_ &&
++        rex::cvar::HasNonDefaultValue(legacy_readback_memexport_cvar_name_);
++  }
++  if (legacy_readback_memexport_overridden_) {
+     return legacy_backend_flag;
+   }
+   return REXCVAR_GET(readback_memexport);
+@@ -358,7 +362,10 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+ 
+   // Volatile for the WAIT_REG_MEM loop.
+   const_cast<volatile uint32_t&>(regs.values[index]) = value;
+-  if (!regs.GetRegisterInfo(index)) {
++  // The register table lookup is only for this debug message; skip it unless
++  // it can be logged (this runs for every register write).
++  if (auto* gpu_log = ::rex::GetLoggerRaw(::rex::log::gpu());
++      gpu_log && gpu_log->should_log(spdlog::level::debug) && !regs.GetRegisterInfo(index)) {
+     REXGPU_DEBUG("GPU: Write to unknown register ({:04X} = {:08X})", index, value);
+   }
+ 
+@@ -705,6 +712,12 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
+ 
+   uint32_t base_index = (packet & 0x7FFF);
+   uint32_t write_one_reg = (packet >> 15) & 0x1;
++  if (!write_one_reg) {
++    // Consecutive registers: take the bulk path, which backends override to
++    // handle whole constant ranges at once instead of register by register.
++    WriteRegisterRangeFromRing(reader, base_index, count);
++    return true;
++  }
+   for (uint32_t m = 0; m < count; m++) {
+     uint32_t reg_data = reader->ReadAndSwap<uint32_t>();
+     uint32_t target_index = write_one_reg ? base_index : base_index + m;
+@@ -933,6 +946,8 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
+                                                   uint32_t count) {
+   SCOPE_profile_cpu_f("gpu");
+ 
++  legacy_readback_memexport_overridden_ = -1;  // re-check the cvar once per frame
++
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+   {
+     static uint64_t last_frame_tick = 0;
+@@ -994,6 +1009,11 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+ 
+   bool matched = false;
+   do {
++    uint64_t wake_epoch;
++    {
++      std::lock_guard<std::mutex> lock(wait_wake_mutex_);
++      wake_epoch = wait_wake_epoch_;
++    }
+     uint32_t value = 0;
+     if (is_memory) {
+       value =
+@@ -1040,7 +1060,11 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+           // User wants it fast and dangerous.
+           rex::thread::MaybeYield();
+         } else {
+-          rex::thread::Sleep(std::chrono::milliseconds(wait / 0x100));
++          // Sleep until the next poll, or until something that may have
++          // satisfied the wait happened (WakeWaits, e.g. after a vblank).
++          std::unique_lock<std::mutex> lock(wait_wake_mutex_);
++          wait_wake_cv_.wait_for(lock, std::chrono::milliseconds(wait / 0x100),
++                                 [&] { return wait_wake_epoch_ != wake_epoch; });
+         }
+         rex::thread::SyncMemory();
+         ReturnFromWait();
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index bab7836a..9bc98019 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -2549,9 +2549,11 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+       vfetch_bits_remaining &= ~(uint32_t(1) << j);
+       uint32_t vfetch_index = i * 32 + j;
+       uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
+-      if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
+-        continue;
+-      }
++      // Request the range on every draw like upstream Xenia. RequestRange is
++      // what uploads pages the CPU has written since the last upload, and is
++      // cheap when they're already valid. Skipping it while the fetch
++      // constant was unchanged left the GPU with stale vertex data when a
++      // title rewrote a vertex buffer in place.
+       xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
+       switch (vfetch_constant.type) {
+         case xenos::FetchConstantType::kVertex:
+@@ -2572,10 +2574,6 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+           return false;
+       }
+       VertexBufferState& state = vertex_buffer_states_[vfetch_index];
+-      if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
+-        vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+-        continue;
+-      }
+       if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+         REXGPU_ERROR(
+             "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
+diff --git a/src/graphics/graphics_system.cpp b/src/graphics/graphics_system.cpp
+index 1adb5541..1d7b2db3 100644
+--- a/src/graphics/graphics_system.cpp
++++ b/src/graphics/graphics_system.cpp
+@@ -171,9 +171,19 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
+         uint64_t no_vsync_interval_ticks = std::max(uint64_t(1), guest_tick_frequency / 1000);
+         uint64_t last_frame_time = chrono::Clock::QueryGuestTickCount();
+         while (vsync_worker_running_) {
+-          uint64_t current_time = chrono::Clock::QueryGuestTickCount();
+           uint64_t interval_ticks =
+               REXCVAR_GET(vsync) ? vsync_interval_ticks : no_vsync_interval_ticks;
++          // Sleep until the tick instead of polling every millisecond.
++          if (chrono::Clock::guest_time_scalar() <= 1.0) {
++            int64_t remaining_us =
++                int64_t(last_frame_time + interval_ticks - chrono::Clock::QueryGuestTickCount()) *
++                1000000 / int64_t(guest_tick_frequency);
++            if (remaining_us > 0) {
++              rex::thread::Sleep(
++                  std::chrono::microseconds(std::min<int64_t>(remaining_us, 100000)));
++            }
++          }
++          uint64_t current_time = chrono::Clock::QueryGuestTickCount();
+           while (current_time - last_frame_time >= interval_ticks) {
+             MarkVblank();
+             last_frame_time += interval_ticks;
+@@ -182,8 +192,6 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
+           // to allow vblanks to fire as fast as the guest clock advances.
+           if (chrono::Clock::guest_time_scalar() > 1.0) {
+             rex::thread::MaybeYield();
+-          } else {
+-            rex::thread::Sleep(std::chrono::milliseconds(1));
+           }
+         }
+         return 0;
+@@ -347,6 +355,13 @@ void GraphicsSystem::MarkVblank() {
+   //     something wrong and the CP will block waiting for code that
+   //     needs to be run in the interrupt.
+   DispatchInterruptCallback(0, 2);
++
++  // The interrupt handler typically releases the flip the command processor is
++  // waiting for (WAIT_REG_MEM on the vsync mailbox): wake it now instead of at
++  // its next poll.
++  if (command_processor_) {
++    command_processor_->WakeWaits();
++  }
+ }
+ 
+ void GraphicsSystem::ClearCaches() {
+diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
+index 78a020a7..33c2fbd3 100644
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -421,6 +421,18 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
+     }
+   }
+ 
++  // Common case: all valid already - no need for the global lock.
++  bool all_valid = true;
++  for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
++    if (!ArePagesValidUnlocked(range.first, range.second)) {
++      all_valid = false;
++      break;
++    }
++  }
++  if (all_valid) {
++    return true;
++  }
++
+   upload_ranges_.clear();
+   auto append_upload_range = [this](uint32_t page_start, uint32_t page_count) {
+     if (!page_count) {
+@@ -500,7 +512,48 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
+   return UploadRanges(upload_ranges_);
+ }
+ 
++// The draw path calls RequestRange for every vertex buffer and texture, and
++// nearly always everything is valid already. Checking that under
++// global_critical_region_ made the GPU command thread contend with guest
++// threads (the lock is process-wide) on every draw. A page reading as valid
++// here is as good as reading it under the lock and then unlocking: a CPU write
++// racing with this check is the same race the locked version has right after
++// it unlocks. Invalid pages fall through to the locked path, which uploads.
++bool SharedMemory::ArePagesValidUnlocked(uint32_t start, uint32_t length) {
++  uint32_t page_first = start >> page_size_log2_;
++  uint32_t page_last = (start + length - 1) >> page_size_log2_;
++  uint32_t block_first = page_first >> 6;
++  uint32_t block_last = page_last >> 6;
++  for (uint32_t i = block_first; i <= block_last; ++i) {
++    uint64_t want = ~uint64_t(0);
++    if (i == block_first) {
++      want &= ~((uint64_t(1) << (page_first & 63)) - 1);
++    }
++    if (i == block_last && (page_last & 63) != 63) {
++      want &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
++    }
++    // Not std::atomic_ref: the NDK's libc++ doesn't have it yet.
++    uint64_t valid = __atomic_load_n(&system_page_flags_valid_[i], __ATOMIC_ACQUIRE);
++    if ((valid & want) != want) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
++  if (!length) {
++    return true;
++  }
++  if (start > kBufferSize || (kBufferSize - start) < length) {
++    return false;
++  }
++  if (!EnsureHostGpuMemoryAllocated(start, length)) {
++    return false;
++  }
++  if (ArePagesValidUnlocked(start, length)) {
++    return true;
++  }
+   std::pair<uint32_t, uint32_t> range(start, length);
+   return RequestRanges(&range, 1);
+ }
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 0b45c0d3..b3dd9016 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <bit>
+ #include <array>
+ #include <atomic>
+ #include <cstdint>
+@@ -3987,9 +3988,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+       vfetch_bits_remaining &= ~(uint32_t(1) << j);
+       uint32_t vfetch_index = i * 32 + j;
+       uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
+-      if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
+-        continue;
+-      }
++      // Request the range on every draw like upstream Xenia. RequestRange is
++      // what uploads pages the CPU has written since the last upload, and is
++      // cheap when they're already valid. Skipping it while the fetch
++      // constant was unchanged left the GPU with stale vertex data when a
++      // title rewrote a vertex buffer in place.
+       xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
+       switch (vfetch_constant.type) {
+         case xenos::FetchConstantType::kVertex:
+@@ -4011,10 +4014,6 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+           return false;
+       }
+       VertexBufferState& state = vertex_buffer_states_[vfetch_index];
+-      if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
+-        vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+-        continue;
+-      }
+       if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+         REXGPU_ERROR(
+             "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
+@@ -6377,6 +6376,26 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
+   }
+ }
+ 
++// Packs the float constants used by a shader (bitmap of vec4s) into a uniform
++// buffer. Copies each run of consecutive used constants at once: with dynamic
++// constant addressing (skinned meshes) all 256 are used, which was 256
++// separate bit scans and 16-byte copies per draw.
++static uint8_t* CopyFloatConstants(uint8_t* mapping, const uint64_t map[4],
++                                   const uint32_t* constants) {
++  for (uint32_t i = 0; i < 4; ++i) {
++    uint64_t entry = map[i];
++    while (entry) {
++      uint32_t first = uint32_t(std::countr_zero(entry));
++      uint32_t count = uint32_t(std::countr_one(entry >> first));
++      size_t size = sizeof(float) * 4 * count;
++      std::memcpy(mapping, constants + (i << 8) + (first << 2), size);
++      mapping += size;
++      entry = count + first >= 64 ? 0 : entry & ~((~uint64_t(0) >> (64 - count - first)));
++    }
++  }
++  return mapping;
++}
++
+ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+                                             const VulkanShader* pixel_shader) {
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+@@ -6476,18 +6495,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+         return false;
+       }
+       buffer_info.range = VkDeviceSize(float_constants_size);
+-      for (uint32_t i = 0; i < 4; ++i) {
+-        uint64_t float_constant_map_entry = current_float_constant_map_vertex_[i];
+-        uint32_t float_constant_index;
+-        while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
+-          float_constant_map_entry &= ~(1ull << float_constant_index);
+-          std::memcpy(
+-              mapping,
+-              &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) + (float_constant_index << 2)],
+-              sizeof(float) * 4);
+-          mapping += sizeof(float) * 4;
+-        }
+-      }
++      mapping = CopyFloatConstants(mapping, current_float_constant_map_vertex_,
++                                   &regs[XE_GPU_REG_SHADER_CONSTANT_000_X]);
+       current_constant_buffers_up_to_date_ |= UINT32_C(1)
+                                               << SpirvShaderTranslator::kConstantBufferFloatVertex;
+     }
+@@ -6505,18 +6514,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+         return false;
+       }
+       buffer_info.range = VkDeviceSize(float_constants_size);
+-      for (uint32_t i = 0; i < 4; ++i) {
+-        uint64_t float_constant_map_entry = current_float_constant_map_pixel_[i];
+-        uint32_t float_constant_index;
+-        while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
+-          float_constant_map_entry &= ~(1ull << float_constant_index);
+-          std::memcpy(
+-              mapping,
+-              &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) + (float_constant_index << 2)],
+-              sizeof(float) * 4);
+-          mapping += sizeof(float) * 4;
+-        }
+-      }
++      mapping = CopyFloatConstants(mapping, current_float_constant_map_pixel_,
++                                   &regs[XE_GPU_REG_SHADER_CONSTANT_256_X]);
+       current_constant_buffers_up_to_date_ |= UINT32_C(1)
+                                               << SpirvShaderTranslator::kConstantBufferFloatPixel;
+     }
+diff --git a/src/system/mmio_handler.cpp b/src/system/mmio_handler.cpp
+index de2c1559..2f072134 100644
+--- a/src/system/mmio_handler.cpp
++++ b/src/system/mmio_handler.cpp
+@@ -506,78 +506,34 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+     }
+   }
+   if (!range) {
+-    // Recheck if the pages are still protected (race condition - another thread
+-    // clears the watch we just hit).
+-    // Do this under the lock so we don't introduce another race condition.
++    // Not MMIO, so either a write watch or an actual access violation.
++    //
++    // Try the callback first: for a watched page it triggers the watch, and for
++    // a page another thread has already unwatched it restores access from the
++    // guest's own protection records. Only if it can't handle the fault, recheck
++    // the host protection. QueryProtect parses /proc/self/maps - thousands of
++    // lines once a GPU driver is loaded - and the snapshot kept for it is dropped
++    // by every Protect call, which is what each write watch ends in: asking first
++    // meant a full parse per fault, under the process-wide global lock.
++    if (access_violation_callback_) {
++      auto lock = global_critical_region_.Acquire();
++      if (access_violation_callback_(std::move(lock), access_violation_callback_context_,
++                                     fault_host_address, is_write)) {
++        return true;
++      }
++    }
+     auto lock = global_critical_region_.Acquire();
+     memory::PageAccess cur_access;
+     size_t page_length = memory::page_size();
+     memory::QueryProtect(fault_host_address, page_length, cur_access);
+     if (cur_access != memory::PageAccess::kNoAccess &&
+         (!is_write || cur_access != memory::PageAccess::kReadOnly)) {
+-      // Another thread has cleared this watch. Abort.
++      // Another thread has changed the protection. Retry the access.
+       return true;
+     }
+-    // The address is not found within any range, so either a write watch or an
+-    // actual access violation.
+-    if (access_violation_callback_) {
+-      auto rip = ex->pc();
+-      // Log diagnostic info about the faulting instruction and guest address.
+-      bool is_null_ptr_fault = (fault_guest_virtual_address < 0x100000u);
+-      if (is_null_ptr_fault) {
+-        REXLOG_ERROR("Null-pointer {} at guest 0x{:08X}",
+-                    is_write ? "write" : "read", fault_guest_virtual_address);
+-      }
+-      // Throttled fault diagnostics: logging synchronously on EVERY fault
+-      // (logcat socket + file sink, flushed per message on FUSE-backed
+-      // storage) stalls the faulting thread for 0.1-1 ms each time under the
+-      // global critical region. A single Dante's Inferno session on Android
+-      // produced 37,836 identical lines this way. Log the first fault per
+-      // host PC in full, then only aggregate counts (still under the global
+-      // lock, so no extra synchronization is needed).
+-      static uint32_t fault_count_total = 0;
+-      static std::unordered_map<uintptr_t, uint32_t> fault_count_per_pc;
+-      ++fault_count_total;
+-      const auto emplace_result =
+-          fault_count_per_pc.try_emplace(static_cast<uintptr_t>(rip), 1);
+-      const bool first_fault_at_pc = emplace_result.second;
+-      if (!first_fault_at_pc) {
+-        ++emplace_result.first->second;
+-      }
+-      // Write-watch faults are the normal CPU->GPU coherency mechanism, not
+-      // errors: on a phone the log line itself (logcat socket + file flush)
+-      // is the expensive part. Report only every 100k, at info level.
+-      if ((fault_count_total % 100000) == 0) {
+-        REXLOG_INFO(
+-            "write-watch faults so far: {} total, {} distinct faulting PCs",
+-            fault_count_total, fault_count_per_pc.size());
+-      }
+-#if REX_PLATFORM_WIN32
+-      if (first_fault_at_pc) {
+-      // Resolve module base for the faulting PC so we can compute RVA
+-      HMODULE hMod = nullptr;
+-      if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+-                             (LPCWSTR)rip, &hMod) && hMod) {
+-        auto base = reinterpret_cast<uintptr_t>(hMod);
+-        REXLOG_ERROR("  module base: 0x{:016X} RVA: 0x{:X}", (uint64_t)base, (uint32_t)((uintptr_t)rip - base));
+-      }
+-      // Try to get a few host return addresses for stack identification
+-      void* frames[16];
+-      int n = CaptureStackBackTrace(0, 16, frames, nullptr);
+-      for (int i = 0; i < n; i++) {
+-        HMODULE hMod2 = nullptr;
+-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+-                               (LPCWSTR)frames[i], &hMod2) && hMod2) {
+-          auto base2 = reinterpret_cast<uintptr_t>(hMod2);
+-          REXLOG_ERROR("  host frame [{}]: 0x{:016X} RVA: 0x{:X}", i, (uint64_t)(uintptr_t)frames[i], (uint32_t)((uintptr_t)frames[i] - base2));
+-        } else {
+-          REXLOG_ERROR("  host frame [{}]: 0x{:016X}", i, (uint64_t)(uintptr_t)frames[i]);
+-        }
+-      }
+-      }
+-#endif
+-      return access_violation_callback_(std::move(lock), access_violation_callback_context_,
+-                                        fault_host_address, is_write);
++    if (fault_guest_virtual_address < 0x100000u) {
++      REXLOG_ERROR("Null-pointer {} at guest 0x{:08X}", is_write ? "write" : "read",
++                   fault_guest_virtual_address);
+     }
+     return false;
+   }

@@ -50,6 +50,12 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
   add_link_options(-Wl,-O2 -Wl,--gc-sections -Wl,--icf=all -Wl,--as-needed -Wl,-z,now)
 endif()
 
+# The spatial CAS / FSR 1 output filters: their shaders ship with the SDK, but the
+# code is only compiled in with the (desktop-only) FidelityFX download. Without this
+# "present_effect = fsr" is refused. For every target: the define changes the layout
+# of a class in rex/ui/presenter.h.
+add_compile_definitions(REX_HAS_FIDELITYFX_SDK=1)
+
 add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
 
 # --- libadrenotools: custom Turnip/Adreno Vulkan driver loader ---------------

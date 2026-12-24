@@ -3,6 +3,17 @@
 # Add entries here as `rexglue codegen` reports unresolved calls, bad function
 # boundaries, or missed jump tables. Keep one comment per entry saying why.
 
+# Condition, count and carry registers and r1/r2/r13 as C++ locals instead of memory
+# (config/codegen.toml of the same project, "batch A"): the compiler can keep them in
+# registers or drop them. The two below must stay off in this game: __finally funclets
+# receive their frame in r12, and mtmsrd / mfmsr is the guest's global lock.
+ctr_as_local = true
+xer_as_local = true
+cr_as_local = true
+reserved_as_local = true
+non_argument_as_local = false
+skip_msr = false
+
 [functions]
 # --- Leaf functions with no .pdata whose cold-path tails sit after the blr and
 #     branch back into the body. Scanner split them / missed the entry.

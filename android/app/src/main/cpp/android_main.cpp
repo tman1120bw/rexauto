@@ -267,11 +267,13 @@ void InstallCrashReporter(const std::string& log_dir) {
 }
 
 // --- built-in sampling profiler ---------------------------------------------
-// Every 5 ms each thread of the process gets SIGPROF; the handler records its
-// pc into a lock-free open-addressing table. Every 20 s a report is written to
+// For 20 s, starting one minute in and then every three minutes, each running
+// thread of the process gets SIGPROF every 10 ms; the handler records its pc into
+// a lock-free open-addressing table. (It used to sample every 5 ms for ever: about
+// 200 passes over every thread's /proc stat file a second.) Each report goes to
 // <logs>/profile.txt: per-thread CPU%, per-core clock (throttling), and the
 // top sampled host functions resolved through dladdr (sub_XXXXXXXX = guest
-// function, librexruntime/librexgpu = runtime). Costs well under 1% CPU.
+// function, librexruntime/librexgpu = runtime). 
 // Disabled with settings.txt `env.REX_PROFILE=0`.
 namespace prof {
 constexpr size_t kSlots = 1 << 16;  // power of two
@@ -346,7 +348,7 @@ void Dump(const std::map<int, ThreadCpu>& prev, const std::map<int, ThreadCpu>& 
   std::ofstream out(g_path, std::ios::trunc);
   if (!out) return;
   const long hz = sysconf(_SC_CLK_TCK);
-  out << REX_APP_NAME << " profile (last " << int(interval_s) << " s window; rewritten every 20 s)\n";
+  out << REX_APP_NAME << " profile (" << int(interval_s) << " s window; rewritten every 3 minutes)\n";
   out << "cpu clocks: " << CpuFreqs() << "\n";
   out << "samples: " << (g_total.load() - total_before) << " in window, dropped " << g_dropped.load() << "\n\n";
 
@@ -416,9 +418,12 @@ void Start(const std::string& log_dir) {
     uint64_t total_before = 0;
     int ticks = 0;
     std::vector<int> tids;
+    std::this_thread::sleep_for(std::chrono::seconds(60));
+    prev = SampleThreads();
+    t_prev = std::chrono::steady_clock::now();
     for (;;) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      if ((ticks++ % 200) == 0) {  // refresh the thread list once a second
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      if ((ticks++ % 100) == 0) {  // refresh the thread list once a second
         tids.clear();
         std::error_code ec;
         for (auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
@@ -443,13 +448,15 @@ void Start(const std::string& log_dir) {
         if (rp[2] != 'R') continue;
         syscall(SYS_tgkill, pid, tid, SIGPROF);
       }
-      if (ticks % 4000 == 0) {  // 20 s
+      if (std::chrono::steady_clock::now() - t_prev >= std::chrono::seconds(20)) {
         auto cur = SampleThreads();
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - t_prev).count();
         Dump(prev, cur, dt, total_before);
-        prev = std::move(cur);
-        t_prev = now;
+        std::this_thread::sleep_for(std::chrono::minutes(3));
+        prev = SampleThreads();
+        t_prev = std::chrono::steady_clock::now();
+        ticks = 0;
         total_before = g_total.load();
       }
     }

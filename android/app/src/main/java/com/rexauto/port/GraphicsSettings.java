@@ -31,7 +31,7 @@ public final class GraphicsSettings {
     public void setVsync(boolean v) { prefs.edit().putBoolean("vsync", v).apply(); }
 
     /** bilinear (cheap) | cas (sharpen) | fsr (upscale) */
-    public String presentEffect() { return prefs.getString("present_effect", "bilinear"); }
+    public String presentEffect() { return prefs.getString("present_effect", "fsr"); }
     public void setPresentEffect(String v) { prefs.edit().putString("present_effect", v).apply(); }
 
     /** Guest video mode (what the game thinks the TV is). 720p is the safe pick. */
@@ -87,6 +87,12 @@ public final class GraphicsSettings {
 
     public boolean daylight() { return prefs.getBoolean("tb2_daylight", false); }
     public void setDaylight(boolean v) { prefs.edit().putBoolean("tb2_daylight", v).commit(); }
+
+    /** Percent of the SDK's own level for the commentary (centre) channel / everything. */
+    public int voiceVolume() { return prefs.getInt("tb2_voice", 180); }
+    public void setVoiceVolume(int v) { prefs.edit().putInt("tb2_voice", v).commit(); }
+    public int volume() { return prefs.getInt("tb2_volume", 130); }
+    public void setVolume(int v) { prefs.edit().putInt("tb2_volume", v).commit(); }
 
     public boolean showFps() { return prefs.getBoolean("show_fps", false); }
     public void setShowFps(boolean v) { prefs.edit().putBoolean("show_fps", v).commit(); }
@@ -171,6 +177,8 @@ public final class GraphicsSettings {
         m.put("env.TB2_FPS60", fps60() ? "1" : "0");
         m.put("env.TB2_MSAA", msaa() ? "1" : "0");
         m.put("env.TB2_DAYLIGHT", daylight() ? "1" : "0");
+        m.put("env.TB2_VOICE", Integer.toString(voiceVolume()));
+        m.put("env.TB2_VOLUME", Integer.toString(volume()));
         m.put("env.REXPORT_TOUCH_PAD", showTouchPad() ? "1" : "0");
         if (fpsCap() > 0) m.put("env.REX_FPS_CAP", Integer.toString(fpsCap()));
         // "env.NAME=value" lines are exported as environment variables by the
