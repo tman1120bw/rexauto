@@ -34,7 +34,7 @@ main() {
   sh_ "dumpsys activity exit-info $PKG" | grep -E 'timestamp=|reason=|description=|rss=' | cut -c1-220 | head -9
   echo "== crash report"
   sh_ "ls -l $D/logs"
-  sh_ "cat $D/logs/crash.txt" | cut -c1-200 | head -60
+  sh_ "cat $D/logs/crash.txt 2>/dev/null || cat $D/logs/crash.prev.txt" | cut -c1-200 | head -60
   echo "== system crash log"
   sh_ "logcat -b crash -d -v brief -t 400" | grep -E "bigs2|signal|Abort|backtrace|#[0-9]+ pc|Cause|fault" | cut -c1-190 | tail -45
   echo "== low memory or graphics errors"
