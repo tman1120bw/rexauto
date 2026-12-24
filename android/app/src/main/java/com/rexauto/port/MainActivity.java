@@ -7,6 +7,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -80,6 +83,56 @@ public class MainActivity extends SDLActivity {
                 | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
     }
 
+    // --- rumble ---------------------------------------------------------------
+    // SDL rumbles pads that have motors of their own. On a handheld with built-in
+    // controls the motor belongs to the device, like a phone's.
+    private static volatile int sRumblePercent = 100;
+
+    /** Called by the native side (android_main.cpp) when the game changes the vibration, 0..65535. */
+    public static void onRumble(int low, int high, boolean padRumbled) {
+        SDLActivity self = mSingleton;
+        if (!(self instanceof MainActivity)) return;
+        MainActivity a = (MainActivity) self;
+        a.mUi.post(() -> {
+            if (padRumbled && hasExternalPad()) return;
+            a.vibrate(Math.max(low, high) / 65535f, 5000);  // held until the game changes it
+        });
+    }
+
+    /** Sets the strength and lets it be felt. */
+    void setRumble(int percent) {
+        sRumblePercent = percent;
+        vibrate(1f, 350);
+    }
+
+    private void vibrate(float strength, long ms) {
+        Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+        if (v == null || !v.hasVibrator()) return;
+        float level = Math.min(1f, strength) * sRumblePercent / 100f;
+        try {
+            if (level <= 0.01f) {
+                v.cancel();
+            } else if (v.hasAmplitudeControl()) {
+                // Below about a fifth a motor this size does not turn.
+                v.vibrate(VibrationEffect.createOneShot(ms, Math.round(50 + 205 * level)));
+            } else {
+                v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+            }
+        } catch (RuntimeException e) {
+            android.util.Log.w("rumble", e);
+        }
+    }
+
+    private static boolean hasExternalPad() {
+        if (android.os.Build.VERSION.SDK_INT < 29) return true;
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d != null && !d.isVirtual() && d.isExternal()
+                    && (d.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) return true;
+        }
+        return false;
+    }
+
     // --- FPS counter --------------------------------------------------------
     private TextView mFps;
     private int mFpsFrames;
@@ -147,6 +200,7 @@ public class MainActivity extends SDLActivity {
         if (PadSettings.get(this).enabled() && new GraphicsSettings(this).showTouchPad()) {
             mGamepad = VirtualPadView.install(this);
         }
+        sRumblePercent = new GraphicsSettings(this).rumble();
         installFpsCounter();
     }
 
@@ -165,6 +219,7 @@ public class MainActivity extends SDLActivity {
     @Override
     protected void onPause() {
         if (mGamepad != null) mGamepad.onHostPause();
+        vibrate(0f, 0);
         super.onPause();
     }
 

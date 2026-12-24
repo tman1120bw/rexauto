@@ -133,6 +133,14 @@ final class TitleMenu extends Dialog {
         }
         choice("Fast shader math (experimental)", "Less work for the graphics chip. Turn it off if things flicker. " + NEXT_START,
                 onOff, () -> gs.fastShaders() ? 1 : 0, i -> gs.setFastShaders(i == 1));
+        choice("Rumble", "The handheld's own motor. It buzzes when you change this. " + NOW,
+                new String[]{"Off", "Light", "Medium", "Full"},
+                () -> gs.rumble() <= 0 ? 0 : gs.rumble() <= 40 ? 1 : gs.rumble() <= 70 ? 2 : 3,
+                i -> {
+                    int percent = new int[]{0, 40, 70, 100}[i];
+                    gs.setRumble(percent);
+                    if (host instanceof MainActivity) ((MainActivity) host).setRumble(percent);
+                });
         choice("Show FPS counter", "Small frame-rate readout in the top left corner. " + NOW,
                 onOff, () -> gs.showFps() ? 1 : 0, i -> gs.setShowFps(i == 1));
         choice("Resolution", "The game draws at 720p. FSR sharpens that up to the screen; 1440p really draws "

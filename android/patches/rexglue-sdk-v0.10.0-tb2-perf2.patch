@@ -137,10 +137,23 @@ index 1cb3faa5..050fc222 100644
  
    std::unique_ptr<DeviceAssignment> assignment_;
 diff --git a/include/rex/input/sdl/sdl_input_driver.h b/include/rex/input/sdl/sdl_input_driver.h
-index cf0e3d19..7ad7373c 100644
+index cf0e3d19..cda453d4 100644
 --- a/include/rex/input/sdl/sdl_input_driver.h
 +++ b/include/rex/input/sdl/sdl_input_driver.h
-@@ -95,6 +95,8 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+@@ -27,6 +27,12 @@
+ 
+ namespace rex::input::sdl {
+ 
++// Told about every change of a pad's vibration, and whether the pad has motors of
++// its own that took it: on a handheld with built-in controls the motor is the
++// device's, not the pad's. Called on guest threads, must return quickly.
++using RumbleListener = void (*)(uint16_t low, uint16_t high, bool pad_rumbled);
++void SetRumbleListener(RumbleListener listener);
++
+ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener {
+  public:
+   explicit SDLInputDriver(rex::ui::Window* window, size_t window_z_order);
+@@ -95,6 +101,8 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
    bool SDL_Gamepad_initialized_;
    std::atomic<int> sdl_events_unflushed_;
    std::atomic<bool> sdl_pumpevents_queued_;
@@ -1092,7 +1105,7 @@ index 813bb1c9..06a25df8 100644
    if (!assignment_) {
      return X_ERROR_DEVICE_NOT_CONNECTED;
 diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
-index c7c440dd..e486f327 100644
+index c7c440dd..863ba89d 100644
 --- a/src/input/sdl/sdl_input_driver.cpp
 +++ b/src/input/sdl/sdl_input_driver.cpp
 @@ -10,6 +10,7 @@
@@ -1103,7 +1116,46 @@ index c7c440dd..e486f327 100644
  #include <filesystem>
  
  #include <rex/assert.h>
-@@ -669,7 +670,16 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
+@@ -30,8 +31,14 @@ namespace {
+ // SDL clamps to SDL_MAX_RUMBLE_DURATION_MS, which is not a public constant.
+ constexpr uint32_t kRumbleDurationMs = 0xFFFF;
+ 
++std::atomic<RumbleListener> g_rumble_listener{nullptr};
++
+ }  // namespace
+ 
++void SetRumbleListener(RumbleListener listener) {
++  g_rumble_listener.store(listener);
++}
++
+ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
+     : InputDriver(window, window_z_order),
+       sdl_events_initialized_(false),
+@@ -239,10 +246,19 @@ X_RESULT SDLInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibr
+   // XInput vibration holds until the guest changes it, but SDL rumble expires,
+   // and a zero duration expires on the next SDL_UpdateJoysticks. Arm it for
+   // SDL's maximum instead; each call cancels the previous effect anyway.
+-  return SDL_RumbleGamepad(controller->sdl, vibration->left_motor_speed,
+-                           vibration->right_motor_speed, kRumbleDurationMs)
+-             ? X_ERROR_SUCCESS
+-             : X_ERROR_FUNCTION_FAILED;
++  const uint16_t low = vibration->left_motor_speed;
++  const uint16_t high = vibration->right_motor_speed;
++  const bool rumbled = SDL_RumbleGamepad(controller->sdl, low, high, kRumbleDurationMs);
++  if (RumbleListener listener = g_rumble_listener.load()) {
++    // Games repeat the same value every frame.
++    static std::atomic<uint32_t> last_value{0};
++    const uint32_t value = uint32_t(low) << 16 | high;
++    if (last_value.exchange(value) != value) {
++      listener(low, high, rumbled);
++    }
++    return X_ERROR_SUCCESS;
++  }
++  return rumbled ? X_ERROR_SUCCESS : X_ERROR_FUNCTION_FAILED;
+ }
+ 
+ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
+@@ -669,7 +685,16 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
  }
  
  void SDLInputDriver::QueueControllerUpdate() {

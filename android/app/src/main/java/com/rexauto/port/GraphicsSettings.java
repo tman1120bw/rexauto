@@ -98,6 +98,10 @@ public final class GraphicsSettings {
     public boolean fastShaders() { return prefs.getBoolean("fast_shaders", false); }
     public void setFastShaders(boolean v) { prefs.edit().putBoolean("fast_shaders", v).commit(); }
 
+    /** Percent of full strength for the device's own motor, 0 = off. */
+    public int rumble() { return prefs.getInt("rumble", 100); }
+    public void setRumble(int v) { prefs.edit().putInt("rumble", v).commit(); }
+
     public boolean showFps() { return prefs.getBoolean("show_fps", false); }
     public void setShowFps(boolean v) { prefs.edit().putBoolean("show_fps", v).commit(); }
 

@@ -57,6 +57,7 @@
 #endif
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
+#include <rex/input/sdl/sdl_input_driver.h>
 #include <rex/logging.h>
 #include <rex/main_android.h>
 #include <rex/memory.h>
@@ -535,6 +536,33 @@ void KeepOffSlowCores() {
   ALOGI("game threads on the %d fast cores: %s", count, ok ? "yes" : "refused");
 }
 
+// The game's vibration, to MainActivity.onRumble.
+jclass g_activity_class = nullptr;
+jmethodID g_on_rumble = nullptr;
+
+void InstallRumble() {
+  auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+  if (!env || !activity) return;
+  jclass local = env->GetObjectClass(activity);
+  g_on_rumble = env->GetStaticMethodID(local, "onRumble", "(IIZ)V");
+  if (!g_on_rumble) {
+    env->ExceptionClear();
+  } else {
+    g_activity_class = static_cast<jclass>(env->NewGlobalRef(local));
+    rex::input::sdl::SetRumbleListener([](uint16_t low, uint16_t high, bool pad_rumbled) {
+      // Attaches the calling guest thread to the VM if it isn't yet.
+      if (auto* e = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv())) {
+        e->CallStaticVoidMethod(g_activity_class, g_on_rumble, jint(low), jint(high),
+                                jboolean(pad_rumbled));
+        if (e->ExceptionCheck()) e->ExceptionClear();
+      }
+    });
+  }
+  env->DeleteLocalRef(local);
+  env->DeleteLocalRef(activity);
+}
+
 int RunAndroidApp() {
   // Foreground apps may lower their own nice value down to -10 without any
   // permission; the guest threads inherit it. Ignored (EACCES) if refused.
@@ -571,6 +599,7 @@ int RunAndroidApp() {
   prof::Start(log_dir);
 
   rex::SetAndroidApplicationContext(java_vm, SDL_GetAndroidActivity(), lib_dir.c_str());
+  InstallRumble();
   rex::thread::AndroidInitialize();
   rex::memory::AndroidInitialize();
   rex::filesystem::AndroidInitialize();
