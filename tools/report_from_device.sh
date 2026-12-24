@@ -42,6 +42,19 @@ main() {
   echo "== end of the game's log"
   sh_ "tail -c 6000 $D/logs/bigs2.log" | cut -c1-220 | tail -20
   echo "== settings"; sh_ "cat $D/settings.txt" | grep -v '^#' | tr '\n' ' '; echo
+  PID=$(sh_ "pidof $PKG" | awk '{print $1}')
+  if [ -n "$PID" ]; then
+    echo "== live, about 20 seconds - keep playing"
+    for i in 1 2 3 4 5 6; do
+      sh_ 'echo "cpu MHz $(for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; do printf "%s " $(($(cat $f)/1000)); done)| gpu busy $(cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>&1 | tail -c 40) MHz $(cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>&1 | tail -c 40)"'
+      sleep 1
+    done
+    sh_ "cat /sys/class/kgsl/kgsl-3d0/max_gpuclk" | sed 's/^/gpu max /' | cut -c1-80
+    sh_ "top -H -b -n 2 -d 5 -m 16 -p $PID -o TID,%CPU,S,CMD | tail -17"
+    sh_ "dumpsys thermalservice | grep -iE 'Thermal Status|mName=(CPU|GPU|skin)' | head -6"
+  else
+    echo "== the game is not running: no live numbers"
+  fi
   echo "== performance"; sh_ "cat $D/logs/profile.txt" | cut -c1-150 | head -65
 }
 main 2>&1 | tee "$OUT/log.txt"
