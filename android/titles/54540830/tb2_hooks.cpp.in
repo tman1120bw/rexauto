@@ -1,0 +1,357 @@
+// The Bigs 2 (Title ID 54540830) - game-specific fixes and options for the
+// rexauto Android port.
+//
+// Ported from mdomangue26/The-Bigs-2-Recompiled (public domain, unlicense.org):
+// src/hooks.cpp, src/frame_stats.cpp, src/render_tweaks.cpp, src/day_lighting.cpp.
+// That project targets ReXGlue 0.11; this file is written against 0.10, which is
+// what rexauto and its Android patch set use, so settings are plain atomics (set
+// from the environment at launch and from the in-game menu through JNI) instead
+// of the 0.11 settings registry.
+//
+// tools/apply_title_pack.py copies this file to port/src/tb2_hooks.cpp with
+// @NAME@ replaced by the project name. It is compiled into the Windows check
+// build too, so an address that does not exist in the supplied disc fails there.
+
+#include "@NAME@_init.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
+#include <thread>
+
+namespace {
+
+// ---------------------------------------------------------------- options
+bool EnvOn(const char* name, bool fallback) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return fallback;
+  return v[0] != '0';
+}
+
+struct Options {
+  // Frame rate in matches: false = the game's own 30, true = 60.
+  std::atomic<bool> fps60{EnvOn("TB2_FPS60", true)};
+  // Main scene 4x MSAA. Read once, when the game sets its render passes up.
+  std::atomic<bool> msaa{EnvOn("TB2_MSAA", false)};
+  // Early-afternoon colours in day games. Read when a park is loaded.
+  std::atomic<bool> daylight{EnvOn("TB2_DAYLIGHT", false)};
+};
+
+// Function-local: libmain.so is loaded (and its globals built) before
+// android_main has read settings.txt into the environment. The first hook that
+// runs comes long after that.
+Options& Opt() {
+  static Options options;
+  return options;
+}
+
+std::atomic<uint32_t> g_swaps{0};
+
+inline uint8_t* Host(uint8_t* base, uint32_t address) { return REX_RAW_ADDR(address); }
+
+inline uint32_t LoadBE32(const uint8_t* p) {
+  return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+}
+
+}  // namespace
+
+// ------------------------------------------------------------- menu bridge
+// Called by android_main.cpp's JNI entry points (the in-game menu).
+extern "C" void tb2_set_option(int id, int value) {
+  switch (id) {
+    case 0: Opt().fps60.store(value != 0); break;
+    case 1: Opt().msaa.store(value != 0); break;
+    case 2: Opt().daylight.store(value != 0); break;
+    default: break;
+  }
+}
+// Frames the game has presented so far (the FPS counter samples it).
+extern "C" uint32_t tb2_frame_count() { return g_swaps.load(std::memory_order_relaxed); }
+
+// -------------------------------------------------------------- frame rate
+// sub_823BA340: the game's D3D Present. One call per frame.
+REX_EXTERN(__imp__sub_823BA340);
+REX_EXTERN(sub_823BA340) {
+  g_swaps.fetch_add(1, std::memory_order_relaxed);
+  __imp__sub_823BA340(ctx, base);
+}
+
+// sub_823B9CB8: queues a flip for the vblank handler. Bits 8-11 of the argument
+// are the minimum number of vblanks between flips: matches ask for 2 (30 fps),
+// menus for 1. The simulation steps by measured time, so 60 does not speed the
+// game up.
+REX_EXTERN(__imp__sub_823B9CB8);
+REX_EXTERN(sub_823B9CB8) {
+  const uint32_t arg = ctx.r3.u32;
+  if (((arg >> 8) & 0xF) > 1 && Opt().fps60.load(std::memory_order_relaxed)) {
+    ctx.r3.u64 = (arg & ~0xF00u) | (1u << 8);
+  }
+  __imp__sub_823B9CB8(ctx, base);
+}
+
+// sub_823B3310: one turn of D3D's wait-for-GPU loop; nonzero = keep waiting. It
+// spins, which on a handheld burns a core's worth of the shared power budget.
+REX_EXTERN(__imp__sub_823B3310);
+REX_EXTERN(sub_823B3310) {
+  __imp__sub_823B3310(ctx, base);
+  if (ctx.r3.u32 != 0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+}
+
+// --------------------------------------------------------------- rendering
+// Without 4x MSAA the 720p scene fits in EDRAM in one piece, so the 3-tile
+// predicated rendering goes too, cutting the scene's GPU commands to about a third.
+REX_EXTERN(__imp__sub_82491BF8);
+REX_EXTERN(sub_82491BF8) {
+  if (!Opt().msaa.load() && ctx.r5.u32 > 1) ctx.r5.u64 = 0;
+  __imp__sub_82491BF8(ctx, base);
+}
+REX_EXTERN(__imp__sub_82491CB8);
+REX_EXTERN(sub_82491CB8) {
+  if (!Opt().msaa.load() && ctx.r5.u32 != 0) ctx.r5.u64 = 0;
+  __imp__sub_82491CB8(ctx, base);
+}
+
+// SetPixelShaderConstantF(r3 device, r4 register, r5 data, r6 count). At a camera
+// cut the depth of field blur has radius 0 and its 16 weights come out NaN, which
+// turns the frame black. Equal weights make that blur a plain copy.
+REX_EXTERN(__imp__sub_823BC8E8);
+REX_EXTERN(sub_823BC8E8) {
+  if (ctx.r4.u32 == 65 && ctx.r6.u32 == 4) {
+    const uint32_t data = ctx.r5.u32;
+    bool all_nan = true;
+    for (uint32_t i = 0; i < 16 && all_nan; ++i) {
+      const uint32_t v = LoadBE32(Host(base, data + i * 4));
+      all_nan = (v & 0x7F800000u) == 0x7F800000u && (v & 0x7FFFFFu) != 0;
+    }
+    if (all_nan) {
+      const uint32_t sixteenth = __builtin_bswap32(0x3D800000u);  // 1/16
+      for (uint32_t i = 0; i < 16; ++i) std::memcpy(Host(base, data + i * 4), &sixteenth, 4);
+    }
+  }
+  __imp__sub_823BC8E8(ctx, base);
+}
+
+// ------------------------------------------------------------ day lighting
+// The picture's last step is colour correction through two 32x32x32 tables per
+// park. Changing every entry in place takes the orange cast out of day games.
+namespace {
+
+constexpr uint32_t kFirstTable = 0x68;
+constexpr uint32_t kNames = 0x40;
+constexpr uint32_t kTableHeader = 48;
+constexpr uint32_t kEntries = 32 * 32 * 32;
+constexpr uint32_t kTableSize = kTableHeader + kEntries * 4;
+
+bool IsDayPark(std::string_view name) {
+  constexpr std::string_view kStart = "ccc_", kEnd = "_stadium.bct";
+  if (!name.starts_with(kStart) || !name.ends_with(kEnd) ||
+      name.size() <= kStart.size() + kEnd.size())
+    return false;
+  const std::string_view park =
+      name.substr(kStart.size(), name.size() - kStart.size() - kEnd.size());
+  if (park.ends_with("_n")) return false;  // night
+  constexpr std::string_view kNotDaylight[] = {"emp", "las", "tmg", "tok", "ts", "tsc"};
+  return std::find(std::begin(kNotDaylight), std::end(kNotDaylight), park) ==
+         std::end(kNotDaylight);
+}
+
+struct Grade {
+  float gain[3];
+  float gamma;
+  float less_yellow;
+};
+constexpr Grade kStadium = {{0.92f, 1.0f, 1.13f}, 0.77f, 0.62f};
+constexpr Grade kPlayers = {{0.98f, 1.0f, 1.05f}, 0.88f, 0.15f};
+
+void ApplyGrade(const Grade& grade, uint8_t* argb) {
+  std::array<float, 256> curve;
+  for (size_t i = 0; i < curve.size(); ++i) curve[i] = std::pow(float(i) / 255.0f, grade.gamma);
+  for (uint32_t i = 0; i < kEntries; ++i, argb += 4) {
+    float c[3];
+    for (int k = 0; k < 3; ++k) c[k] = curve[argb[1 + k]] * grade.gain[k];
+    const float luma = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
+    const float yellow = std::clamp((std::min(c[0], c[1]) - c[2]) / (luma + 0.001f), 0.0f, 1.0f);
+    const float saturation = 1.0f - grade.less_yellow * yellow;
+    for (int k = 0; k < 3; ++k) {
+      const float v = std::clamp(luma + (c[k] - luma) * saturation, 0.0f, 1.0f);
+      argb[1 + k] = uint8_t(v * 255.0f + 0.5f);
+    }
+  }
+}
+
+void RegradeDayLighting(uint8_t* base, uint32_t source, uint32_t source_size, uint32_t buffer) {
+  static std::atomic<uint32_t> players_table{0};  // expected next, 0 = none
+  if (!buffer || source < kFirstTable || source_size < 8 || source == buffer) return;
+  if (LoadBE32(Host(base, source)) != kTableSize) return;
+  constexpr uint8_t kTexture[] = {5, 1, 1, 2, 4, 0, 0, 0x20, 0, 0x22, 1, 0x20};
+  uint8_t* table = Host(base, buffer);
+  if (std::memcmp(table, kTexture, sizeof(kTexture)) != 0) return;
+  if (source == players_table.exchange(0)) {
+    ApplyGrade(kPlayers, table + kTableHeader);
+    return;
+  }
+  const uint8_t* file = Host(base, source - kFirstTable);
+  if (LoadBE32(file) != 0x01020304 || LoadBE32(file + 12) != 2 ||
+      LoadBE32(file + 0x20) != kFirstTable)
+    return;
+  const char* text = reinterpret_cast<const char*>(file + kNames);
+  size_t length = 0;
+  while (length < kFirstTable - kNames && text[length]) ++length;
+  if (!IsDayPark(std::string_view(text, length)) || !Opt().daylight.load()) return;
+  ApplyGrade(kStadium, table + kTableHeader);
+  players_table = source - kFirstTable + LoadBE32(file + 0x34);
+}
+
+}  // namespace
+
+// sub_8240BD00(src, src_size, out_size*, ...): unpacks a file, returns the buffer.
+REX_EXTERN(__imp__sub_8240BD00);
+REX_EXTERN(sub_8240BD00) {
+  const uint32_t source = ctx.r3.u32, source_size = ctx.r4.u32;
+  __imp__sub_8240BD00(ctx, base);
+  RegradeDayLighting(base, source, source_size, ctx.r3.u32);
+}
+
+// ------------------------------------------------------------- game fixes
+// XTitleServerCreateEnumerator, used by the in-game-ads thread. The SDK's stub
+// returns a positive error the game takes for success; it then walks off the end
+// of its stack and retries for ever. Fail the way the game checks for.
+REX_EXTERN(sub_82566AA0) {
+  (void)base;
+  ctx.r3.u64 = 0x80070490;  // HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+}
+
+// Mid-asm hook at 0x820D4C48 (tb2_overrides.toml): an empty save list is a
+// success with 0 items, not "Unable To Connect To Device".
+void TB2_EmptySaveListIsSuccess(PPCRegister& r3) {
+  if (r3.u32 == 0x12) r3.u64 = 0;  // ERROR_NO_MORE_FILES
+}
+
+// XeCryptMd5*: stubs in SDK 0.10. The game reads the digest straight out of the
+// state struct, which signs its saves:
+//   { u32 processed; u8 digest[16]; u8 block[64]; }
+namespace {
+
+struct Md5State {
+  uint8_t processed[4];  // big endian
+  uint8_t digest[16];
+  uint8_t block[64];
+};
+static_assert(sizeof(Md5State) == 0x54);
+
+uint32_t Processed(const Md5State* s) { return LoadBE32(s->processed); }
+void SetProcessed(Md5State* s, uint32_t v) {
+  for (int i = 0; i < 4; ++i) s->processed[i] = uint8_t(v >> (24 - 8 * i));
+}
+
+inline uint32_t Rotl(uint32_t x, int c) { return (x << c) | (x >> (32 - c)); }
+
+void Md5Transform(uint32_t h[4], const uint8_t* p) {
+  static constexpr uint32_t K[64] = {
+      0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a,
+      0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+      0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340,
+      0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+      0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8,
+      0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+      0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+      0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+      0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92,
+      0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+      0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+  };
+  static constexpr int R[16] = {7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21};
+  uint32_t m[16];
+  for (int i = 0; i < 16; ++i)
+    m[i] = uint32_t(p[i * 4]) | uint32_t(p[i * 4 + 1]) << 8 | uint32_t(p[i * 4 + 2]) << 16 |
+           uint32_t(p[i * 4 + 3]) << 24;
+  uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+  for (int i = 0; i < 64; ++i) {
+    uint32_t f;
+    int g;
+    if (i < 16) { f = (b & c) | (~b & d); g = i; }
+    else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) & 15; }
+    else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) & 15; }
+    else { f = c ^ (b | ~d); g = (7 * i) & 15; }
+    const uint32_t t = d;
+    d = c;
+    c = b;
+    b = b + Rotl(a + f + K[i] + m[g], R[(i / 16) * 4 + (i & 3)]);
+    a = t;
+  }
+  h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+}
+
+void LoadH(const Md5State* s, uint32_t h[4]) {
+  for (int i = 0; i < 4; ++i)
+    h[i] = uint32_t(s->digest[i * 4]) | uint32_t(s->digest[i * 4 + 1]) << 8 |
+           uint32_t(s->digest[i * 4 + 2]) << 16 | uint32_t(s->digest[i * 4 + 3]) << 24;
+}
+void StoreH(Md5State* s, const uint32_t h[4]) {
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j) s->digest[i * 4 + j] = uint8_t(h[i] >> (8 * j));
+}
+
+void Md5Init(Md5State* s) {
+  std::memset(s, 0, sizeof(*s));
+  const uint32_t h[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
+  StoreH(s, h);
+}
+
+void Md5Update(Md5State* s, const uint8_t* in, uint32_t len) {
+  uint32_t h[4];
+  LoadH(s, h);
+  uint32_t used = Processed(s) & 63;
+  SetProcessed(s, Processed(s) + len);
+  while (len) {
+    const uint32_t n = std::min(64 - used, len);
+    std::memcpy(s->block + used, in, n);
+    used += n; in += n; len -= n;
+    if (used == 64) { Md5Transform(h, s->block); used = 0; }
+  }
+  StoreH(s, h);
+}
+
+void Md5Final(Md5State* s) {
+  const uint64_t bits = uint64_t(Processed(s)) * 8;
+  static const uint8_t pad[64] = {0x80};
+  const uint32_t used = Processed(s) & 63;
+  Md5Update(s, pad, used < 56 ? 56 - used : 120 - used);
+  uint8_t length[8];
+  for (int i = 0; i < 8; ++i) length[i] = uint8_t(bits >> (8 * i));
+  Md5Update(s, length, 8);
+}
+
+}  // namespace
+
+REX_EXTERN(__imp__XeCryptMd5Init) {
+  if (ctx.r3.u32) Md5Init(reinterpret_cast<Md5State*>(Host(base, ctx.r3.u32)));
+}
+REX_EXTERN(__imp__XeCryptMd5Update) {
+  if (ctx.r3.u32 && ctx.r4.u32 && ctx.r5.u32)
+    Md5Update(reinterpret_cast<Md5State*>(Host(base, ctx.r3.u32)), Host(base, ctx.r4.u32),
+              ctx.r5.u32);
+}
+REX_EXTERN(__imp__XeCryptMd5Final) {
+  if (!ctx.r3.u32) return;
+  auto* s = reinterpret_cast<Md5State*>(Host(base, ctx.r3.u32));
+  Md5Final(s);
+  if (ctx.r4.u32 && ctx.r5.u32)
+    std::memcpy(Host(base, ctx.r4.u32), s->digest, std::min<uint32_t>(16, ctx.r5.u32));
+}
+REX_EXTERN(__imp__XeCryptMd5) {
+  Md5State s;
+  Md5Init(&s);
+  if (ctx.r3.u32 && ctx.r4.u32) Md5Update(&s, Host(base, ctx.r3.u32), ctx.r4.u32);
+  if (ctx.r5.u32 && ctx.r6.u32) Md5Update(&s, Host(base, ctx.r5.u32), ctx.r6.u32);
+  if (ctx.r7.u32 && ctx.r8.u32) Md5Update(&s, Host(base, ctx.r7.u32), ctx.r8.u32);
+  Md5Final(&s);
+  if (ctx.r9.u32 && ctx.r10.u32)
+    std::memcpy(Host(base, ctx.r9.u32), s.digest, std::min<uint32_t>(16, ctx.r10.u32));
+}

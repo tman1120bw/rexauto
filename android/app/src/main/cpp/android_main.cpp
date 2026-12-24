@@ -599,7 +599,10 @@ int RunAndroidApp() {
     }
     std::unique_ptr<rex::ui::WindowedApp> app = creator(app_context);
     if (app->OnInitialize()) {
-      rexport::gamepad::EnsureVirtualPadAttached();
+      // Off when the launcher found built-in controls: the touch pad would only
+      // take a second player's slot.
+      const char* touch = std::getenv("REXPORT_TOUCH_PAD");
+      if (!touch || touch[0] != '0') rexport::gamepad::EnsureVirtualPadAttached();
       result = app_context.RunMainMessageLoop();
     } else {
       REXLOG_ERROR("OnInitialize failed - see earlier errors");

@@ -94,7 +94,17 @@ set_target_properties(recomp PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 target_link_libraries(recomp PUBLIC rex::runtime rexui)
 
 # --- app library loaded by SDLActivity ----------------------------------------
+# Game-specific hooks (tools/apply_title_pack.py). Sources of the app library, not
+# of the recomp archive: they replace weak symbols of the generated code, and an
+# archive member that only does that is never linked.
+set(REX_TITLE_SOURCES "")
+if(EXISTS "${REX_PORT_DIR}/src/tb2_hooks.cpp")
+    list(APPEND REX_TITLE_SOURCES "${REX_PORT_DIR}/src/tb2_hooks.cpp")
+endif()
+
 add_library(main SHARED
+    title_menu_jni.cpp
+    ${REX_TITLE_SOURCES}
     android_gamepad.cpp
     android_main.cpp
     "${REX_PORT_DIR}/src/main.cpp"

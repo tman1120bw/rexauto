@@ -73,6 +73,48 @@ public final class GraphicsSettings {
     public int fpsCap() { return prefs.getInt("fps_cap", 0); }
     public void setFpsCap(int v) { prefs.edit().putInt("fps_cap", v).apply(); }
 
+    // --- the game's settings menu (TitleMenu) ------------------------------
+    // commit(), not apply(): "Quit to launcher" ends the process.
+    /** 60 fps in matches instead of the game's 30. */
+    public boolean fps60() { return prefs.getBoolean("tb2_fps60", true); }
+    public void setFps60(boolean v) {
+        prefs.edit().putBoolean("tb2_fps60", v).commit();
+        if (v && fpsCap() > 0 && fpsCap() < 60) prefs.edit().putInt("fps_cap", 0).commit();
+    }
+
+    public boolean msaa() { return prefs.getBoolean("tb2_msaa", false); }
+    public void setMsaa(boolean v) { prefs.edit().putBoolean("tb2_msaa", v).commit(); }
+
+    public boolean daylight() { return prefs.getBoolean("tb2_daylight", false); }
+    public void setDaylight(boolean v) { prefs.edit().putBoolean("tb2_daylight", v).commit(); }
+
+    public boolean showFps() { return prefs.getBoolean("show_fps", false); }
+    public void setShowFps(boolean v) { prefs.edit().putBoolean("show_fps", v).commit(); }
+
+    /** anisotropic_override value (0 off, 2 = 2x, 3 = 4x, 4 = 8x, 5 = 16x); -2 = the preset's. */
+    public int anisotropy() { return prefs.getInt("anisotropy", -2); }
+    public void setAnisotropy(int v) { prefs.edit().putInt("anisotropy", v).commit(); }
+
+    /** On-screen pad: auto (only without a physical controller) | on | off. */
+    public String touchControls() { return prefs.getString("touch_controls", "auto"); }
+    public void setTouchControls(String v) { prefs.edit().putString("touch_controls", v).commit(); }
+
+    public boolean showTouchPad() {
+        String v = touchControls();
+        return v.equals("on") || (v.equals("auto") && !hasPhysicalGamepad());
+    }
+
+    private static boolean hasPhysicalGamepad() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+            if (d == null || d.isVirtual()) continue;
+            int gamepad = android.view.InputDevice.SOURCE_GAMEPAD;
+            int joystick = android.view.InputDevice.SOURCE_JOYSTICK;
+            if ((d.getSources() & gamepad) == gamepad && (d.getSources() & joystick) == joystick) return true;
+        }
+        return false;
+    }
+
     /** Extra raw cvars (advanced): "key=value" per line. */
     public String extra() { return prefs.getString("extra", ""); }
     public void setExtra(String v) { prefs.edit().putString("extra", v == null ? "" : v).apply(); }
@@ -125,6 +167,11 @@ public final class GraphicsSettings {
         } else if (p.equals("balanced")) {
             m.put("anisotropic_override", "3");          // 4x
         }
+        if (anisotropy() != -2) m.put("anisotropic_override", Integer.toString(anisotropy()));
+        m.put("env.TB2_FPS60", fps60() ? "1" : "0");
+        m.put("env.TB2_MSAA", msaa() ? "1" : "0");
+        m.put("env.TB2_DAYLIGHT", daylight() ? "1" : "0");
+        m.put("env.REXPORT_TOUCH_PAD", showTouchPad() ? "1" : "0");
         if (fpsCap() > 0) m.put("env.REX_FPS_CAP", Integer.toString(fpsCap()));
         // "env.NAME=value" lines are exported as environment variables by the
         // native side (the dispatcher reads REX_HEAL_DISCOVER via getenv).

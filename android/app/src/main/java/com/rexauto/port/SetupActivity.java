@@ -117,6 +117,7 @@ public class SetupActivity extends Activity {
         playBtn = button(root, R.string.play, v -> launchGame());
         pickBtn = button(root, R.string.pick_iso, v -> pickFile());
         pickDirBtn = button(root, R.string.pick_folder, v -> pickFolder());
+        button(root, R.string.title_menu, v -> new TitleMenu(this, false).show());
         gfxBtn = button(root, R.string.graphics, v -> showGraphicsDialog());
         driverBtn = button(root, R.string.gpu_driver, v -> showDriverDialog());
         logsBtn = button(root, R.string.logs, v -> showLogsDialog());
@@ -645,7 +646,9 @@ public class SetupActivity extends Activity {
                 .setView(sv)
                 .setPositiveButton(android.R.string.ok, (d, w) -> {
                     gs.setPreset(presets[preset.getSelectedItemPosition()]);
-                    gs.setFpsCap(caps[fps.getSelectedItemPosition()]);
+                    int cap = caps[fps.getSelectedItemPosition()];
+                    gs.setFpsCap(cap);
+                    if (cap > 0 && cap < 60) gs.setFps60(false);
                     gs.setResolutionScale(scale.getSelectedItemPosition() + 1);
                     gs.setPresentEffect(effects[effect.getSelectedItemPosition()]);
                     int[] m = modes[mode.getSelectedItemPosition()];
