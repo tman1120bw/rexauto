@@ -94,6 +94,10 @@ public final class GraphicsSettings {
     public int volume() { return prefs.getInt("tb2_volume", 130); }
     public void setVolume(int v) { prefs.edit().putInt("tb2_volume", v).commit(); }
 
+    /** Lets the GPU fuse multiplies and adds in the game's shaders. */
+    public boolean fastShaders() { return prefs.getBoolean("fast_shaders", false); }
+    public void setFastShaders(boolean v) { prefs.edit().putBoolean("fast_shaders", v).commit(); }
+
     public boolean showFps() { return prefs.getBoolean("show_fps", false); }
     public void setShowFps(boolean v) { prefs.edit().putBoolean("show_fps", v).commit(); }
 
@@ -131,6 +135,7 @@ public final class GraphicsSettings {
         m.put("draw_resolution_scale_x", Integer.toString(resolutionScale()));
         m.put("draw_resolution_scale_y", Integer.toString(resolutionScale()));
         m.put("vsync", Boolean.toString(vsync()));
+        m.put("vulkan_precise_shader_math", Boolean.toString(!fastShaders()));
         m.put("present_effect", presentEffect());
         m.put("video_mode_width", Integer.toString(videoWidth()));
         m.put("video_mode_height", Integer.toString(videoHeight()));
@@ -151,6 +156,8 @@ public final class GraphicsSettings {
             // shader compile off the render thread; skip presenting frames the
             // GPU could not finish in time instead of queueing them up
             m.put("async_shader_compilation", "true");
+            // leave cores to the game while it plays on
+            m.put("vulkan_pipeline_creation_threads", "3");
             m.put("vulkan_async_skip_incomplete_frames", "true");
             // present: FIFO only (mailbox/immediate keep the GPU busy rendering
             // frames the panel never shows -- pure heat on a phone)

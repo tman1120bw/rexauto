@@ -131,6 +131,8 @@ final class TitleMenu extends Dialog {
                     new int[]{50, 75, 100, 130, 160, 200}, gs::volume,
                     v -> { gs.setVolume(v); nativeSet(OPT_VOLUME, v); });
         }
+        choice("Fast shader math (experimental)", "Less work for the graphics chip. Turn it off if things flicker. " + NEXT_START,
+                onOff, () -> gs.fastShaders() ? 1 : 0, i -> gs.setFastShaders(i == 1));
         choice("Show FPS counter", "Small frame-rate readout in the top left corner. " + NOW,
                 onOff, () -> gs.showFps() ? 1 : 0, i -> gs.setShowFps(i == 1));
         choice("Resolution", "The game draws at 720p. FSR sharpens that up to the screen; 1440p really draws "

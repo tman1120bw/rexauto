@@ -14,6 +14,7 @@
  * SDL_RunApp on a dedicated thread which lands here.
  */
 
+#include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_main.h>
 #include <SDL3/SDL_system.h>
 
@@ -26,6 +27,7 @@
 #include <unwind.h>
 #include <sys/syscall.h>
 #include <pthread.h>
+#include <sched.h>
 
 #include <algorithm>
 #include <atomic>
@@ -504,10 +506,43 @@ void LoadCustomVulkanDriver(const std::string& internal_dir, const std::string& 
 #endif
 }
 
+// Keeps the game off the efficiency cores: the scheduler likes to put its many
+// half-busy threads there, and the frame then waits for them. Threads inherit the
+// mask of the one that starts them, so once here covers all. The mask is every core
+// whose top clock is above the slowest cluster's.
+void KeepOffSlowCores() {
+  cpu_set_t allowed;
+  CPU_ZERO(&allowed);
+  if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return;
+  std::map<int, long> khz;
+  long slowest = 0;
+  for (int c = 0; c < CPU_SETSIZE; ++c) {
+    if (!CPU_ISSET(c, &allowed)) continue;
+    std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/cpuinfo_max_freq");
+    long v = 0;
+    if (!(f >> v) || v <= 0) return;  // unknown: leave it to the scheduler
+    khz[c] = v;
+    slowest = slowest ? std::min(slowest, v) : v;
+  }
+  cpu_set_t fast;
+  CPU_ZERO(&fast);
+  for (auto& [c, v] : khz) {
+    if (v > slowest) CPU_SET(c, &fast);
+  }
+  const int count = CPU_COUNT(&fast);
+  if (count < 4) return;  // too few to hold the game's threads
+  const bool ok = sched_setaffinity(0, sizeof(fast), &fast) == 0;
+  ALOGI("game threads on the %d fast cores: %s", count, ok ? "yes" : "refused");
+}
+
 int RunAndroidApp() {
   // Foreground apps may lower their own nice value down to -10 without any
   // permission; the guest threads inherit it. Ignored (EACCES) if refused.
   setpriority(PRIO_PROCESS, 0, -10);
+  KeepOffSlowCores();
+  // With it SDL_WaitEvent never sleeps on Android: every pass of its loop queues a
+  // sentinel event, and queueing one is what wakes the loop.
+  SDL_SetHint(SDL_HINT_POLL_SENTINEL, "0");
   const std::string lib_dir = QueryNativeLibraryDir();
   JavaVM* java_vm = QueryJavaVm();
   if (lib_dir.empty()) ALOGE("nativeLibraryDir unresolved - GPU plugin loading will fail");
