@@ -1,18 +1,6 @@
 # One-click Android APK: Actions -> "Recompile for Android" -> Run workflow,
 # paste a link to the game (default.xex / ISO / GoD / STFS / zip), press the
-# button. Two jobs:
-#
-#   recompile (windows)  the normal rexauto pipeline up to `build` -- extract,
-#                        setjmp, deepextract, codegen + every static heal, and a
-#                        clang build to prove the generated C++ compiles. Its
-#                        output (generated/ + manifest + cures) is the input of:
-#   apk (ubuntu)         ReXGlue SDK v0.10.0 + the Android patch set from
-#                        deivid22srk/hells-gate-recomp-android, NDK r27 build of
-#                        the recompiled code as libmain.so + librexgpu-xenos.so,
-#                        a launcher (SetupActivity) that shows
-#                        "<Game> - Android Edition", takes the ISO, extracts it
-#                        into app storage, gates on Title ID, and exposes the
-#                        graphics settings. Output: <name>-android.apk artifact.
+# button.
 
 name: Recompile for Android
 
@@ -81,7 +69,15 @@ jobs:
           python-version: "3.12"
       - name: Python deps
         shell: pwsh
-        run: python -m pip install -q --upgrade pip pillow
+        run: python -m pip install -q --upgrade pip pillow gdown
+
+      - name: Patch ci_fetch.py (fix gdown fuzzy=True TypeError)
+        shell: pwsh
+        run: |
+          $f = "tools/ci_fetch.py"
+          if (Test-Path $f) {
+            (Get-Content $f -Raw) -replace ',\s*fuzzy=True', '' | Set-Content $f -Encoding utf8
+          }
 
       - name: Toolchain
         shell: pwsh
@@ -132,20 +128,33 @@ jobs:
 
           python rexauto.py "${{ steps.fetch.outputs.container }}" --name "${{ inputs.name }}" --until init
 
-          $manifest = Get-ChildItem "$work\port" -Filter "*_manifest.toml" | Select-Object -First 1
-          git clone --depth 1 https://github.com/mdomangue26/The-Bigs-2-Recompiled.git "$env:TEMP\tb2"
-          $tb2 = Get-Content "$env:TEMP\tb2\thebigs2_manifest.toml" -Raw
-          $orig = Get-Content $manifest.FullName -Raw
-          $header = ($orig -split '(?m)^\[functions\]')[0]
-          $body = ($tb2 -split '(?m)^\[functions\]', 2)[1]
-          ($header + "`n[functions]`n" + $body) | Set-Content $manifest.FullName -Encoding utf8
+          # Clone The Bigs 2 Recompiled and merge its verified manifest + overrides.toml
+          $tb2Dir = "$env:TEMP\tb2"
+          if (Test-Path $tb2Dir) { Remove-Item -Recurse -Force $tb2Dir }
+          git clone --depth 1 https://github.com/mdomangue26/The-Bigs-2-Recompiled.git $tb2Dir
 
-          # Inject custom Recomp Settings, 60 FPS, and Day Lighting hooks
-          if (Test-Path "$env:TEMP\tb2\assets") { Copy-Item -Recurse -Force "$env:TEMP\tb2\assets" "$work\port\assets" }
-          Get-ChildItem "$env:TEMP\tb2\src" -Exclude "main.cpp","*online*","*net*" | Copy-Item -Destination "$work\port\src" -Force
-          $cmake = "$work\port\CMakeLists.txt"
-          if (Test-Path $cmake) {
-            Add-Content -Path $cmake -Value "`nfile(GLOB TB2_EXTRA_SOURCES `"`${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp`")`nlist(REMOVE_ITEM TB2_EXTRA_SOURCES `"`${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp`")`ntarget_sources(`${PROJECT_NAME} PRIVATE `${TB2_EXTRA_SOURCES})`n"
+          $manifest = Get-ChildItem "$work\port" -Filter "*_manifest.toml" | Select-Object -First 1
+          $tb2Manifest = Join-Path $tb2Dir "thebigs2_manifest.toml"
+          if ($manifest -and (Test-Path $tb2Manifest)) {
+            $tb2 = Get-Content $tb2Manifest -Raw
+            $orig = Get-Content $manifest.FullName -Raw
+            $header = ($orig -split '(?m)^\[functions\]')[0]
+            $body = ($tb2 -split '(?m)^\[functions\]', 2)[1]
+            if ($body) {
+              ($header + "`n[functions]`n" + $body) | Set-Content $manifest.FullName -Encoding utf8
+            }
+          }
+
+          # Copy config/overrides.toml so codegen resolves switch tables & missing leaf funcs
+          $overrides = Join-Path $tb2Dir "config\overrides.toml"
+          if (Test-Path $overrides) {
+            New-Item -ItemType Directory -Force "$work\port\config" | Out-Null
+            Copy-Item -Force $overrides "$work\port\config\overrides.toml"
+          }
+
+          # Copy assets if present (safe for Android launcher)
+          if (Test-Path "$tb2Dir\assets") {
+            Copy-Item -Recurse -Force "$tb2Dir\assets" "$work\port\assets"
           }
 
           $args = @("${{ steps.fetch.outputs.container }}", "--name", "${{ inputs.name }}",
@@ -174,6 +183,7 @@ jobs:
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item -Recurse "$port\generated" "$out\generated"
           Copy-Item -Recurse "$port\src" "$out\src"
+          if (Test-Path "$port\config") { Copy-Item -Recurse "$port\config" "$out\config" }
           if (Test-Path "$port\assets") { Copy-Item -Recurse "$port\assets" "$out\assets" }
           Get-ChildItem $port -File -Filter *.toml | Copy-Item -Destination $out
           Get-ChildItem $port -File -Filter *.cmake -ErrorAction SilentlyContinue | Copy-Item -Destination $out
@@ -295,9 +305,9 @@ jobs:
           set -euo pipefail
           APK=android/app/build/outputs/apk/release/app-release.apk
           unzip -l "$APK" > /tmp/apk.txt
-          grep -q "lib/arm64-v8a/libmain.so" /tmp/apk.txt || { echo "::error::libmain.so missing"; exit 1; }
-          grep -Eq "lib/arm64-v8a/librexgpu-xenos.*\.so" /tmp/apk.txt || { echo "::error::GPU plugin missing"; exit 1; }
-          grep -q "assets/xbox360_titles.json" /tmp/apk.txt || { echo "::error::title DB missing"; exit 1; }
+          grep -q "lib/arm64-v8a/libmain.so" /tmp/apk.txt || { echo "::error::libmain.so missing"; exit 1 }
+          grep -Eq "lib/arm64-v8a/librexgpu-xenos.*\.so" /tmp/apk.txt || { echo "::error::GPU plugin missing"; exit 1 }
+          grep -q "assets/xbox360_titles.json" /tmp/apk.txt || { echo "::error::title DB missing"; exit 1 }
           grep -q "lib/arm64-v8a/libadrenotools.so" /tmp/apk.txt && grep -q "lib/arm64-v8a/libmain_hook.so" /tmp/apk.txt || echo "::warning::libadrenotools not packaged - custom GPU drivers will be unavailable"
           cp "$APK" "${{ runner.temp }}/${{ inputs.name }}-android.apk"
           SIZE=$(stat -c%s "$APK")
